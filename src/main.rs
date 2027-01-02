@@ -15295,6 +15295,7 @@ fn list(path: &Path) -> io::Result<()> {
                 println!("{:>12}  {}", e.size(), sanitize_display(&decode_raw_name(&e.path_bytes())));
             }
             println!("{count} files");
+            tar_stream_complete(path, f)?;
         }
         Format::Rar => {
             let (entries, files) = rar_list(path)?;
@@ -15335,6 +15336,121 @@ fn tar_reader(path: &Path, f: Format) -> io::Result<Box<dyn Read>> {
         Format::TarZst => Box::new(zstd::Decoder::new(file)?),
         _ => return Err(bad("not a tar archive")),
     })
+}
+
+/// True when the decompressed tar stream is one archive:
+/// headers walk cleanly to the end-of-archive zero
+/// blocks and only zero padding follows. A second tar
+/// concatenated inside the compression wrapper (or junk
+/// after the end blocks) is content the entry walk
+/// stops before; listing, extracting, or converting
+/// only the first archive would silently drop it, so
+/// the stream refuses instead. The trailing scan is
+/// budgeted: zero padding past the budget is unjudged
+/// and refuses the same way rather than decoding a
+/// padding flood without bound.
+fn tar_stream_complete(path: &Path, f: Format) -> io::Result<()> {
+    let mut reader = tar_reader(path, f)?;
+    let mut entries: u64 = 0;
+    loop {
+        let mut head = [0u8; 512];
+        let mut got = 0usize;
+        while got < 512 {
+            match reader.read(&mut head[got..])? {
+                0 => break,
+                n => got += n,
+            }
+        }
+        if got == 0 {
+            // EOF exactly on a block boundary.
+            return Ok(());
+        }
+        if got < 512 {
+            if head[..got].iter().all(|b| *b == 0) {
+                return Ok(());
+            }
+            return Err(bad(
+                "truncated tar header at end of stream; refusing a partial archive",
+            ));
+        }
+        if head.iter().all(|b| *b == 0) {
+            // End blocks: only zero padding may follow.
+            let mut scanned: u64 = 0;
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                if buf[..n].iter().any(|b| *b != 0) {
+                    return Err(bad(
+                        "data after the tar end blocks (a concatenated archive or junk inside the wrapper); refusing to drop it",
+                    ));
+                }
+                scanned += n as u64;
+                if scanned > 256 * 1024 * 1024 {
+                    return Err(bad(
+                        "tar zero padding past the scan budget; the stream end is unjudged and refuses",
+                    ));
+                }
+            }
+        }
+        // Header checksum, unsigned or signed byte sum.
+        let stored = std::str::from_utf8(&head[148..156])
+            .ok()
+            .and_then(|s| {
+                u64::from_str_radix(s.trim_matches([' ', '\0']), 8).ok()
+            });
+        let sum = |signed: bool| -> u64 {
+            head.iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    if (148..156).contains(&i) {
+                        b' ' as i64
+                    } else if signed {
+                        *b as i8 as i64
+                    } else {
+                        *b as i64
+                    }
+                })
+                .sum::<i64>() as u64
+        };
+        if stored.is_none_or(|s| s != sum(false) && s != sum(true)) {
+            return Err(bad("corrupt tar header checksum"));
+        }
+        let size = if head[124] & 0x80 != 0 {
+            let mut v: u64 = (head[124] & 0x7f) as u64;
+            for b in &head[125..136] {
+                v = v
+                    .checked_shl(8)
+                    .and_then(|v| v.checked_add(*b as u64))
+                    .ok_or_else(|| bad("tar entry size overflow"))?;
+            }
+            v
+        } else {
+            std::str::from_utf8(&head[124..136])
+                .ok()
+                .and_then(|s| {
+                    u64::from_str_radix(s.trim_matches([' ', '\0']), 8).ok()
+                })
+                .ok_or_else(|| bad("corrupt tar entry size"))?
+        };
+        entries += 1;
+        if entries > 4_000_000 {
+            return Err(bad("too many tar entries"));
+        }
+        // Skip the entry data, rounded to a block.
+        let mut remaining = size.div_ceil(512) * 512;
+        let mut buf = vec![0u8; 256 * 1024];
+        while remaining > 0 {
+            let want = remaining.min(buf.len() as u64) as usize;
+            let n = reader.read(&mut buf[..want])?;
+            if n == 0 {
+                return Err(bad("truncated tar entry data"));
+            }
+            remaining -= n as u64;
+        }
+    }
 }
 
 /// Normalize an archive entry name for this platform: backslash is
@@ -16087,6 +16203,13 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
         verify_sfx_payload_end(path, fs::metadata(path)?.len())?;
     } else {
         warn_trailing_data(path);
+    }
+    // A concatenated second tar inside the wrapper is
+    // not extracted by the entry walk; refuse before
+    // writing anything rather than extracting a subset
+    // with a success verdict.
+    if is_tar(format) {
+        tar_stream_complete(path, format)?;
     }
     fs::create_dir_all(&dest)
         .map_err(|e| bad_create(format!("cannot create destination {}: {e}", dest.display())))?;
@@ -21336,6 +21459,7 @@ pub fn test(path: &Path) -> io::Result<()> {
                 if e.header().entry_type().is_file() { n += 1; }
                 copy_cancel(&mut e, &mut io::sink())?;
             }
+            tar_stream_complete(path, f)?;
             println!("{}: OK ({n} files)", path.display());
         }
         Format::Rar => {
@@ -21671,6 +21795,17 @@ fn list_entry_infos_inner(
                     hard_link: etype.is_hard_link(),
                 });
             }
+            // The entry walk stops at the end blocks; a
+            // concatenated archive behind them is not in
+            // this listing. Strict listing refuses, the
+            // lenient form reports the listing incomplete
+            // so salvage counts the dropped tail.
+            if let Err(e) = tar_stream_complete(path, f) {
+                if strict {
+                    return Err(e);
+                }
+                corrupt_msg = Some(e.to_string());
+            }
         }
         Format::Rar => {
             // Quick-open first: when the locator points at a valid
@@ -21779,6 +21914,7 @@ pub fn list_entries(path: &Path) -> io::Result<Vec<String>> {
                 let e = e?;
                 out.push(format!("{:>12}  {}", e.size(), sanitize_display(&decode_raw_name(&e.path_bytes()))));
             }
+            tar_stream_complete(path, f)?;
         }
         Format::Rar => out.extend(rar_list(path)?.0),
         Format::Legacy(kind) => {
@@ -28735,6 +28871,35 @@ fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
         }
         None => None,
     };
+    // Content the entry listing does not cover (an
+    // alternate directory tree, appended data after the
+    // archive end, a wrapper or set neighbour around a
+    // legacy archive) is not recovered by salvaging the
+    // listed entries: the repair is incomplete, never a
+    // silent success that dropped it.
+    let listing_err = listing_err.or_else(|| {
+        if let Ok(Format::Legacy(kind)) = detect(path) {
+            if let Some(tree) = legacy::alternate_tree(path, kind) {
+                return Some(format!(
+                    "the {tree} tree of this image is not recovered"
+                ));
+            }
+            if legacy::parses(path, kind)
+                && !legacy::plain_archive(path, kind)
+            {
+                return Some(
+                    "data around the archive (appended bytes, a stub or wrapper, set neighbours, or unaccounted internal ranges) is not recovered"
+                        .to_string(),
+                );
+            }
+        }
+        match trailing_data_len(path) {
+            Some(n) if n > 0 => {
+                Some(format!("{n} appended byte(s) after the archive end are not recovered"))
+            }
+            _ => None,
+        }
+    });
     // Salvaging an encrypted archive must not silently
     // produce a plaintext copy, and a damaged archive
     // whose encryption cannot be proven must not read as
@@ -29714,12 +29879,18 @@ fn roundtrip_blockers(
     // Lenient listing: entries are still visible when a
     // header check reports damage, and those entries are
     // exactly the ones extraction would skip or collapse.
-    let (infos, _) = list_entry_infos_inner(path, false).map_err(|e| {
+    let (infos, incomplete) = list_entry_infos_inner(path, false).map_err(|e| {
         bad(&format!(
             "{what} cannot verify the entries of {} ({e}); refusing rather than converting or scanning an unproven subset",
             path.display()
         ))
     })?;
+    if let Some(incomplete) = incomplete {
+        return Err(bad(&format!(
+            "{what} cannot verify the entries of {} ({incomplete}); refusing rather than converting or scanning an unproven subset",
+            path.display()
+        )));
+    }
     let mut seen: HashMap<String, bool> = HashMap::new();
     // Every ancestor of every entry seen so far, so the
     // file-above-entries check is a set lookup instead of
@@ -30336,6 +30507,21 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
             if let Some(tree) = legacy::alternate_tree(&input_abs, kind) {
                 eprintln!(
                     "warning: convert lists only one directory tree of this image; the {tree} tree is not converted"
+                );
+            } else if legacy::parses(&input_abs, kind)
+                && !legacy::plain_archive(&input_abs, kind)
+            {
+                eprintln!(
+                    "warning: convert does not carry data around the archive in {} (appended bytes, a stub or wrapper, set neighbours, or unaccounted internal ranges)",
+                    input.display()
+                );
+            }
+        }
+        if let Some(n) = trailing_data_len(&input_abs) {
+            if n > 0 {
+                eprintln!(
+                    "warning: convert does not carry {n} appended byte(s) after the archive end in {}",
+                    input.display()
                 );
             }
         }
@@ -33505,6 +33691,20 @@ fn trailing_data_len(path: &Path) -> Option<u64> {
             (end <= effective).then_some(effective - end)
         }
         Format::Tar => tar_trailing_len(path, effective),
+        // Inside a compression wrapper the appended
+        // data is measured in the decompressed stream:
+        // a concatenated second tar or junk after the
+        // end blocks counts, however the wrapper tiles.
+        f @ (Format::TarGz
+        | Format::TarBz2
+        | Format::TarXz
+        | Format::TarZst) => {
+            Some(if tar_stream_complete(path, f).is_ok() {
+                0
+            } else {
+                1
+            })
+        }
         Format::Legacy(kind) => {
             // The declared/proven legacy end measures the
             // tail the same way: bytes after a cabinet's
@@ -34633,13 +34833,20 @@ fn plain_archive_contents(path: &Path, format: Format) -> bool {
         Format::Rar => rar_header_valid_at(path, 0),
         Format::SevenZ
         | Format::Gz
-        | Format::TarGz
         | Format::Bz2
-        | Format::TarBz2
         | Format::Xz
+        | Format::Zst => plain_detected_archive(path, format),
+        // A compressed tar is plain only when the stream
+        // tiles the file and the tar inside it is one
+        // archive: a concatenated second tar inside the
+        // wrapper is data a recreate would drop.
+        f @ (Format::TarGz
+        | Format::TarBz2
         | Format::TarXz
-        | Format::Zst
-        | Format::TarZst => plain_detected_archive(path, format),
+        | Format::TarZst) => {
+            plain_detected_archive(path, f)
+                && tar_stream_complete(path, f).is_ok()
+        }
         Format::Tar => {
             let mut head = [0u8; 512];
             let read = File::open(path)
@@ -34660,6 +34867,7 @@ fn plain_archive_contents(path: &Path, format: Format) -> bool {
                 .map(|(i, b)| if (148..156).contains(&i) { b' ' as u64 } else { *b as u64 })
                 .sum();
             stored == Some(sum)
+                && tar_stream_complete(path, Format::Tar).is_ok()
         }
         // A legacy container is plain only when it parses
         // whole with a proven end at the file end and no
@@ -34689,7 +34897,7 @@ fn tar_header_plausible(head: &[u8]) -> bool {
     // runs after them: scanning 512 bytes at every
     // candidate offset of a zero-filled file would
     // amplify the prefix scan by the header size.
-    if head[0] == 0 || head[500..512].iter().any(|b| *b != 0) {
+    if head[0] == 0 {
         return false;
     }
     if head.iter().all(|b| *b == 0) {
@@ -35154,10 +35362,11 @@ fn container_signature(rest: &[u8]) -> Option<&'static str> {
 }
 
 /// True when `rest` starts a uuencode entry header: the
-/// plain and base64 forms, a three- or four-digit octal
-/// mode, and a name. Judging only the three-digit plain
-/// form let the other spellings carry a payload behind a
-/// prefix unrecognized.
+/// plain and base64 forms, an octal mode of one to four
+/// digits (the forms the entry parser accepts), and a
+/// name. Judging only the three-digit plain form let
+/// the other spellings carry a payload behind a prefix
+/// unrecognized.
 fn uue_begin_line(rest: &[u8]) -> bool {
     let after = if let Some(r) = rest.strip_prefix(b"begin-base64") {
         r
@@ -35176,7 +35385,7 @@ fn uue_begin_line(rest: &[u8]) -> bool {
         .iter()
         .take_while(|b| (b'0'..=b'7').contains(b))
         .count();
-    (3..=4).contains(&digits)
+    (1..=4).contains(&digits)
         && after
             .get(digits)
             .is_some_and(|b| *b == b' ' || *b == b'\t')
@@ -35432,13 +35641,24 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
             if rest.starts_with(b"MSCF")
                 && rest.len() >= 36
                 && rest[4..8] == [0, 0, 0, 0]
+                && rest[12..16] == [0, 0, 0, 0]
+                && rest[20..24] == [0, 0, 0, 0]
                 && u32le(rest, 8) >= 36
+                && u32le(rest, 16) >= 36
+                && rest[24] == 3
+                && rest[25] == 1
             {
                 return Some("CAB");
             }
-            if rest[0] == 0x60 && rest.starts_with(&[0x60, 0xea]) && rest.len() >= 8 {
+            if rest[0] == 0x60 && rest.starts_with(&[0x60, 0xea]) && rest.len() >= 4 {
                 let basic = u16::from_le_bytes([rest[2], rest[3]]) as usize;
-                if (30..=2600).contains(&basic) && rest.len() >= 8 + basic {
+                if basic == 0 {
+                    return Some("ARJ");
+                }
+                if rest.len() >= 8
+                    && (30..=2600).contains(&basic)
+                    && rest.len() >= 8 + basic
+                {
                     *arj_validations += 1;
                     if *arj_validations > 4096 {
                         return Some("ARJ");
@@ -35527,7 +35747,11 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
             }
             if rest.len() >= 512
                 && rest[0] != 0
-                && rest[500..512].iter().all(|b| *b == 0)
+                && (&rest[257..262] == b"ustar"
+                    || rest[257..265].iter().all(|b| *b == 0))
+                && rest[148..156].iter().all(|b| {
+                    (b'0'..=b'7').contains(b) || *b == b' ' || *b == 0
+                })
             {
                 *header_validations += 1;
                 if *header_validations > 4096 {
@@ -44295,8 +44519,10 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                 && head[12..16] == [0, 0, 0, 0]
                 && head[20..24] == [0, 0, 0, 0]
                 && u32le(&head, 8) >= 36
-                && head[24] == 1
-                && head[25] == 3
+                && u32le(&head, 16) >= 36
+                // Version minor 3, major 1.
+                && head[24] == 3
+                && head[25] == 1
             {
                 return Some("CAB");
             }
@@ -44304,7 +44530,11 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
             // 16: ISO CD001, or a UDF sequence (BEA01,
             // BOOT2, CDW02, TEA01 around an NSR02/NSR03),
             // which a pure UDF image carries instead.
-            for sector_no in 16..24u64 {
+            // The whole recognition area: a sequence
+            // behind a longer descriptor run, a
+            // terminator, or an interleaved descriptor
+            // is still an image layer.
+            for sector_no in 16..64u64 {
                 let mut sector = [0u8; 64];
                 if read_exact_at(&mut f, sector_no * 2048, &mut sector)
                     .is_err()
@@ -44327,15 +44557,6 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                 {
                     return Some("ISO/UDF");
                 }
-                if sector[0] != 0
-                    || !matches!(
-                        &sector[1..6],
-                        b"BEA01" | b"BOOT2" | b"CD001" | b"CDW02"
-                            | b"TEA01"
-                    )
-                {
-                    break;
-                }
             }
         }
         if let Some(label) = disk_image_signature(path) {
@@ -44349,6 +44570,7 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
         payload_offset: u64,
         kind: &str,
         code_prefix: bool,
+        scan_start: u64,
     ) -> bool {
         let section = |path: &Path| -> Option<io::Take<File>> {
             let mut file = File::open(path).ok()?;
@@ -44371,10 +44593,63 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                 }
             }
         }
+        // Output produced before a decode failure or
+        // truncation, capped: a stream that decoded a
+        // run of output and then ran into the payload
+        // boundary was a truncated layer, not magic
+        // bytes in other data, which fail in the first
+        // codes. At the scan start there is no literal
+        // to excuse, so any output counts there; a
+        // small stream elsewhere must still decode a
+        // run before failing.
+        fn decode_partial(decoder: &mut dyn Read, at_start: bool) -> bool {
+            let mut buf = [0u8; 64 * 1024];
+            let mut total: u64 = 0;
+            loop {
+                match decoder.read(&mut buf) {
+                    Ok(0) => return total > 0,
+                    Ok(n) => {
+                        total += n as u64;
+                        if total > 64 * 1024 * 1024 {
+                            return true;
+                        }
+                    }
+                    Err(_) => {
+                        return total >= 16 || (at_start && total > 0);
+                    }
+                }
+            }
+        }
+        let at_start = candidate == scan_start;
+        // A stream header claim the payload cuts off
+        // before the header completes: only the magic
+        // and a few header bytes sit in the prefix, and
+        // stripping would drop the claim whole.
+        let header_claim = payload_offset.saturating_sub(candidate)
+            <= match kind {
+                // A small complete stream plus a few
+                // junk bytes before the payload is the
+                // same claim as a cut-off header.
+                "gzip" | "bzip2" | "xz" | "zstd" | "z" => 32,
+                _ => 0,
+            };
+        if header_claim && candidate < payload_offset {
+            return true;
+        }
+        let prefix_section = |path: &Path| -> Option<io::Take<File>> {
+            let mut file = File::open(path).ok()?;
+            file.seek(SeekFrom::Start(candidate)).ok()?;
+            Some(file.take(payload_offset.saturating_sub(candidate)))
+        };
         match kind {
             "gzip" => {
                 gzip_member_end(path, candidate, limit, true, 64 * 1024 * 1024)
                     .is_some()
+                    || prefix_section(path).is_some_and(|section| {
+                        let mut decoder =
+                            flate2::read::GzDecoder::new(section);
+                        decode_partial(&mut decoder, at_start)
+                    })
             }
             "z" => {
                 // A .Z stream has no terminator or
@@ -44387,18 +44662,40 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                 // themselves.
                 legacy::z_stream_decodes(path, candidate, payload_offset)
                     || legacy::z_stream_decodes(path, candidate, limit)
+                    // A small stream at the scan start
+                    // decodes a few bytes and then runs
+                    // into the payload; no literal excuse
+                    // applies at that position.
+                    || (at_start
+                        && legacy::z_stream_partial(
+                            path,
+                            candidate,
+                            payload_offset,
+                        ) > 0)
             }
             "bzip2" => {
                 let Some(section) = section(path) else { return false };
                 let mut decoder =
                     bzip2::bufread::BzDecoder::new(io::BufReader::new(section));
-                decode_capped(&mut decoder) && decoder.total_in() > 0
+                (decode_capped(&mut decoder) && decoder.total_in() > 0)
+                    || prefix_section(path).is_some_and(|section| {
+                        let mut decoder = bzip2::bufread::BzDecoder::new(
+                            io::BufReader::new(section),
+                        );
+                        decode_partial(&mut decoder, at_start)
+                    })
             }
             "xz" => {
                 let Some(section) = section(path) else { return false };
                 let mut decoder =
                     xz2::bufread::XzDecoder::new(io::BufReader::new(section));
-                decode_capped(&mut decoder) && decoder.total_in() > 0
+                (decode_capped(&mut decoder) && decoder.total_in() > 0)
+                    || prefix_section(path).is_some_and(|section| {
+                        let mut decoder = xz2::bufread::XzDecoder::new(
+                            io::BufReader::new(section),
+                        );
+                        decode_partial(&mut decoder, at_start)
+                    })
             }
             "zstd" => {
                 // A standard frame proves itself by
@@ -44431,8 +44728,10 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                     }
                     let size = u32::from_le_bytes(size) as u64;
                     let end = candidate + 8 + size;
+                    // A skippable frame whose claimed end
+                    // runs past the file is a truncated
+                    // layer claim at an exact placement.
                     return size > 0
-                        && end <= limit
                         && (!code_prefix
                             || candidate == 0
                             || end == payload_offset
@@ -44443,6 +44742,18 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                     Ok(decoder) => {
                         let mut decoder = decoder.single_frame();
                         decode_capped(&mut decoder)
+                            || prefix_section(path).is_some_and(|section| {
+                                zstd::Decoder::new(section).is_ok_and(
+                                    |decoder| {
+                                        let mut decoder =
+                                            decoder.single_frame();
+                                        decode_partial(
+                                            &mut decoder,
+                                            at_start,
+                                        )
+                                    },
+                                )
+                            })
                     }
                     Err(_) => false,
                 }
@@ -44493,6 +44804,11 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                 break;
             }
             let at = data_base + i as u64;
+            // True when `rest` runs into the payload
+            // boundary: a header claim cut off there is
+            // a truncated layer, judged by the fields
+            // that fit in the prefix.
+            let boundary = at + rest.len() as u64 >= offset;
             if rest[0] == b'P' && rest.starts_with(b"PK\x05\x06") && rest.len() >= 22 {
                 let comment_len = u16le(rest, 20) as u64;
                 let end = at + 22 + comment_len;
@@ -44516,6 +44832,75 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                     }
                 }
             }
+            // ZIP records without a surviving end record:
+            // a local or central header in the prefix is
+            // a ZIP layer (complete, truncated by the
+            // payload, or holding the payload as a stored
+            // entry) even when no end record validates.
+            if rest[0] == b'P'
+                && (rest.starts_with(b"PK\x03\x04")
+                    || rest.starts_with(b"PK\x01\x02")
+                    || rest.starts_with(b"PK\x06\x06")
+                    || rest.starts_with(b"PK\x06\x07")
+                    || (rest.starts_with(b"PK\x05\x06")
+                        && rest.len() < 22
+                        && boundary)
+                    || (boundary
+                        && rest.len() >= 3
+                        && (b"PK\x03\x04".starts_with(rest)
+                            || b"PK\x01\x02".starts_with(rest)
+                            || b"PK\x05\x06".starts_with(rest))))
+            {
+                let local = rest.starts_with(b"PK\x03\x04");
+                let central = rest.starts_with(b"PK\x01\x02");
+                let plausible = if local || central {
+                    let (ver_at, method_at, name_len_at, extra_len_at) =
+                        if local { (4, 8, 26, 28) } else { (6, 10, 28, 30) };
+                    let field = |at: usize| -> Option<u16> {
+                        rest.get(at..at + 2)
+                            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                    };
+                    let version_ok = field(ver_at)
+                        .is_none_or(|v| v & 0xff <= 63);
+                    let method_ok = field(method_at).is_none_or(|m| {
+                        matches!(
+                            m,
+                            0 | 1 | 6 | 8 | 9 | 12 | 14 | 93 | 95 | 98
+                        )
+                    });
+                    let name_len = field(name_len_at);
+                    let name_ok = match name_len {
+                        Some(0) => false,
+                        Some(n) if n > 4096 => false,
+                        Some(n) => {
+                            let name_at = extra_len_at + 2;
+                            let avail =
+                                rest.len().saturating_sub(name_at);
+                            let take = (n as usize).min(avail);
+                            rest[name_at..name_at + take]
+                                .iter()
+                                .all(|b| *b >= 0x20 && *b != 0x7f)
+                        }
+                        None => boundary,
+                    };
+                    version_ok && method_ok && name_ok
+                } else {
+                    // End-record and ZIP64 claims cut off
+                    // by the payload, or complete claims
+                    // whose directory never validated.
+                    boundary || rest.len() >= 22
+                };
+                if plausible {
+                    return Some("ZIP");
+                }
+            }
+            if boundary
+                && rest.len() >= 3
+                && rest.len() < 6
+                && b"7z\xbc\xaf\x27\x1c".starts_with(rest)
+            {
+                return Some("7z");
+            }
             if rest[0] == b'7'
                 && rest.starts_with(b"7z\xbc\xaf\x27\x1c")
                 && !sevenz_at.contains(&at)
@@ -44528,7 +44913,11 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
             }
             if rest.len() >= 512
                 && rest[0] != 0
-                && rest[500..512].iter().all(|b| *b == 0)
+                && (&rest[257..262] == b"ustar"
+                    || rest[257..265].iter().all(|b| *b == 0))
+                && rest[148..156]
+                    .iter()
+                    .all(|b| (b'0'..=b'7').contains(b) || *b == b' ' || *b == 0)
             {
                 header_validations += 1;
                 if header_validations > 4096 {
@@ -44538,27 +44927,91 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                     return Some("tar");
                 }
             }
-            if rest[0] == b'M' && rest.starts_with(b"MSCF") && rest.len() >= 36 {
+            // A tar header the payload cuts off: the
+            // name and the octal fields that fit are
+            // the claim, and the checksum that would
+            // judge the whole header sits past the
+            // boundary.
+            if boundary
+                && (108..512).contains(&rest.len())
+                && rest[0] != 0
+                && rest[..100]
+                    .iter()
+                    .take_while(|b| **b != 0)
+                    .all(|b| *b >= 0x20 && *b != 0x7f)
+                && rest[100..108]
+                    .iter()
+                    .all(|b| (b'0'..=b'7').contains(b) || *b == b' ' || *b == 0)
+                && rest[100..108]
+                    .iter()
+                    .any(|b| (b'0'..=b'7').contains(b))
+                && (rest.len() < 136
+                    || (rest[124..136].iter().all(|b| {
+                        (b'0'..=b'7').contains(b) || *b == b' ' || *b == 0
+                    }) && rest[124..136]
+                        .iter()
+                        .any(|b| (b'0'..=b'7').contains(b)))
+                    || rest[124] & 0x80 != 0)
+                && (rest.len() < 156
+                    || rest[148..156]
+                        .iter()
+                        .any(|b| (b'0'..=b'7').contains(b)))
+                && (rest.len() < 262
+                    || &rest[257..262] == b"ustar"
+                    || rest[257..262].iter().all(|b| *b == 0))
+            {
+                return Some("tar");
+            }
+            if rest[0] == b'M' && rest.starts_with(b"MSCF") {
                 // A cabinet extending past the payload is a
                 // container holding it, not only a cabinet
                 // ending before it: either way stripping
-                // the prefix drops the cabinet whole.
-                let size = u32le(rest, 8) as u64;
-                if rest[4..8] == [0, 0, 0, 0]
-                    && rest[12..16] == [0, 0, 0, 0]
-                    && rest[20..24] == [0, 0, 0, 0]
-                    && size >= 36
-                    && rest[24] == 1
-                    && rest[25] == 3
-                    && (36..=size).contains(&(u32le(rest, 16) as u64))
-                    && u16le(rest, 26) > 0
-                    && u32le(rest, 28) > 0
+                // the prefix drops the cabinet whole. A
+                // header the payload cuts off is judged
+                // by the fields that fit: reserved fields
+                // zero, declared size and file-table
+                // offset plausible, version minor 3 /
+                // major 1 where those bytes are present.
+                let field_ok = |from: usize, to: usize| {
+                    rest.get(from..to)
+                        .is_none_or(|b| b.iter().all(|b| *b == 0))
+                };
+                let size_ok = rest
+                    .get(8..12)
+                    .is_none_or(|b| u32le(b, 0) >= 36);
+                let coff_ok = rest
+                    .get(16..20)
+                    .is_none_or(|b| u32le(b, 0) >= 36);
+                let version_ok = rest.get(24).is_none_or(|b| *b == 3)
+                    && rest.get(25).is_none_or(|b| *b == 1);
+                if field_ok(4, 8)
+                    && field_ok(12, 16)
+                    && field_ok(20, 24)
+                    && size_ok
+                    && coff_ok
+                    && version_ok
+                    && (rest.len() >= 36 || boundary)
                 {
                     return Some("CAB");
                 }
             }
-            if rest.starts_with(&[0x60, 0xea]) && rest.len() >= 8 {
+            if rest.starts_with(&[0x60, 0xea]) && rest.len() >= 4 {
                 let basic = u16::from_le_bytes([rest[2], rest[3]]) as usize;
+                // An end marker alone, or a header claim
+                // the payload cuts off before the
+                // first-header-size byte, is a truncated
+                // ARJ layer.
+                if basic == 0
+                    || (boundary
+                        && rest.len() < 8
+                        && (30..=2600).contains(&basic))
+                {
+                    return Some("ARJ");
+                }
+                if rest.len() < 8 {
+                    // Judged again with more bytes in the
+                    // next chunk; nothing else to check.
+                } else
                 if (30..=2600).contains(&basic) && rest.len() >= 8 + basic {
                     arj_validations += 1;
                     if arj_validations > 4096 {
@@ -44615,22 +45068,23 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                     }
                 } else if header_size >= 22
                     && at + 2 + header_size as u64 > offset
-                    && rest.len() >= 21
-                    && rest[20] <= 1
+                    && (rest.len() < 21 || rest[20] <= 1)
                 {
                     // A level-0/1 header claim cut off by
                     // the payload: the checksum byte is
                     // present but the bytes it sums run
-                    // past the boundary.
+                    // past the boundary, or the claim is
+                    // cut off before the level byte.
                     return Some("LZH");
                 }
-                // Level-2 headers carry a u16 total size
-                // and an extended-header chain instead of
-                // the level-0/1 checksum byte: total size,
-                // level byte, then size/type extended
-                // headers (a filename header among them)
-                // tiling inside the claimed total.
-                if rest.len() >= 24 && rest[20] == 2 {
+                // Level-2 and level-3 headers carry a
+                // u16 total size and an extended-header
+                // chain instead of the level-0/1 checksum
+                // byte: total size, level byte, then
+                // size/type extended headers (a filename
+                // header among them) tiling inside the
+                // claimed total.
+                if rest.len() >= 24 && matches!(rest[20], 2 | 3) {
                     let total =
                         u16::from_le_bytes([rest[0], rest[1]]) as usize;
                     if (24..=65535).contains(&total) {
@@ -44710,14 +45164,33 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                 && i > 0
                 && data[i - 1] == 0
                 && at >= 32769
-                && rest.len() >= 64
+                && rest.len() >= 6
                 && rest[5] == 1
-                && rest[6..64].iter().all(|b| *b == 0)
+                && rest[6..rest.len().min(64)]
+                    .iter()
+                    .all(|b| *b == 0)
+                && (rest.len() >= 64 || boundary)
             {
                 // BEA01/TEA01 count on their own: a
                 // truncated recognition sequence may
                 // carry no NSR descriptor before the
-                // payload boundary.
+                // payload boundary, and a descriptor
+                // the payload cuts off before its
+                // reserved area completes still counts.
+                return Some("ISO/UDF");
+            }
+            // A descriptor identifier itself cut off by
+            // the payload at a sector start.
+            if boundary
+                && rest.len() >= 3
+                && rest.len() < 6
+                && i > 0
+                && matches!(data[i - 1], 0 | 1 | 2 | 3 | 255)
+                && at >= 32769
+                && [b"CD001".as_slice(), b"NSR02", b"NSR03", b"BEA01", b"TEA01"]
+                    .iter()
+                    .any(|id| id.starts_with(rest))
+            {
                 return Some("ISO/UDF");
             }
             // A UUE begin line is long and specific (mode,
@@ -44737,6 +45210,83 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                 // before its newline is still a begin
                 // line claim in the prefix.
                 return Some("UUE");
+            }
+            // A begin claim cut off before the name, or
+            // before the mode completes, at the payload
+            // boundary.
+            if boundary
+                && rest.len() < 64
+                && (rest == b"begin"
+                    || rest == b"begin-base64"
+                    || rest
+                        .strip_prefix(b"begin ")
+                        .or_else(|| rest.strip_prefix(b"begin\t"))
+                        .or_else(|| rest.strip_prefix(b"begin-base64 "))
+                        .or_else(|| rest.strip_prefix(b"begin-base64\t"))
+                        .is_some_and(|after| {
+                            let digits = after
+                                .iter()
+                                .take_while(|b| (b'0'..=b'7').contains(b))
+                                .count();
+                            (1..=4).contains(&digits)
+                                && after[digits..]
+                                    .iter()
+                                    .all(|b| *b == b' ' || *b == b'\t')
+                        }))
+            {
+                return Some("UUE");
+            }
+            // Encoded lines and their terminator with
+            // no begin line in the prefix: the entry
+            // body is still a layer stripping drops.
+            // Judged at a line start, a bounded run of
+            // well-formed data lines ending in the
+            // terminator line.
+            if (i == 0 || data[i - 1] == b'\n' || at == scan_start)
+                && (32..=96).contains(&rest[0])
+            {
+                let mut lines = rest.split(|b| *b == b'\n');
+                let mut data_lines = 0usize;
+                let mut orphan = false;
+                for line in lines.by_ref().take(65) {
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    if line == b"end" || line == b"====" {
+                        orphan = data_lines > 0;
+                        break;
+                    }
+                    if line.is_empty() || line.len() > 62 {
+                        break;
+                    }
+                    let count = ((line[0] - 32) & 63) as usize;
+                    if count == 0 {
+                        // The zero-count line that closes
+                        // an entry before its terminator.
+                        if data_lines == 0
+                            || !line[1..].iter().all(|b| *b == b' ')
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    if count > 45 {
+                        break;
+                    }
+                    let needed = count.div_ceil(3) * 4;
+                    if line.len() - 1 < needed
+                        || !line[1..1 + needed]
+                            .iter()
+                            .all(|b| (32..=96).contains(b))
+                        || !line[1 + needed..]
+                            .iter()
+                            .all(|b| *b == b' ')
+                    {
+                        break;
+                    }
+                    data_lines += 1;
+                }
+                if orphan {
+                    return Some("UUE");
+                }
             }
             // Further containers, each judged by header
             // structure rather than magic alone. A
@@ -44957,6 +45507,12 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
     // forged signature headers force gigabytes of work.
     let mut sevenz_validated: u64 = 0;
     for at in &sevenz_at {
+        // A signature header the payload cuts off
+        // before its CRC field completes is a
+        // truncated layer claim.
+        if at + 32 > offset {
+            return Some("7z");
+        }
         let mut head = [0u8; 32];
         let Ok(mut f) = File::open(path) else { continue };
         if read_exact_at(&mut f, *at, &mut head).is_err()
@@ -45036,7 +45592,7 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
         // container holding it, at any offset, not only
         // at offset 0.
         let limit = fs::metadata(path).map(|m| m.len()).unwrap_or(offset);
-        if stream_layer_at(path, *at, limit, offset, kind, code_prefix) {
+        if stream_layer_at(path, *at, limit, offset, kind, code_prefix, scan_start) {
             return Some(kind);
         }
     }
@@ -54410,6 +54966,274 @@ mod tests {
     }
 
     #[test]
+    fn prefix_truncated_layers_and_concatenated_tar() {
+        let dir = unique_temp_dir("rustrar-prefix-trunc").unwrap();
+        // A real ZIP payload to sit behind each prefix.
+        let src = dir.join("payload.txt");
+        fs::write(&src, b"payload marker").unwrap();
+        let zip_path = dir.join("payload.zip");
+        create_archive(
+            &zip_path,
+            &[src.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        let zip_bytes = fs::read(&zip_path).unwrap();
+        let layer = |prefix: &[u8]| -> Option<&'static str> {
+            let path = dir.join("probe.exe");
+            let mut bytes = prefix.to_vec();
+            bytes.extend_from_slice(&zip_bytes);
+            fs::write(&path, &bytes).unwrap();
+            prefix_archive_layer(&path, prefix.len() as u64)
+        };
+
+        // Real cabinet header (version minor 3, major
+        // 1), complete and truncated by the payload.
+        let mut cab = vec![0u8; 36];
+        cab[..4].copy_from_slice(b"MSCF");
+        cab[8..12].copy_from_slice(&100u32.to_le_bytes());
+        cab[16..20].copy_from_slice(&44u32.to_le_bytes());
+        cab[24] = 3;
+        cab[25] = 1;
+        cab[26..28].copy_from_slice(&1u16.to_le_bytes());
+        cab[28..30].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(layer(&cab), Some("CAB"));
+        assert_eq!(layer(&cab[..20]), Some("CAB"));
+        // s- over a real cabinet prefix refuses and
+        // leaves the input byte-identical.
+        let exe = dir.join("cabbed.exe");
+        let mut exe_bytes = cab.clone();
+        exe_bytes.extend_from_slice(&zip_bytes);
+        fs::write(&exe, &exe_bytes).unwrap();
+        assert!(convert_from_sfx(&exe).is_err());
+        assert_eq!(fs::read(&exe).unwrap(), exe_bytes);
+        assert!(!dir.join("cabbed.zip").exists());
+
+        // ZIP local header with no end record, a local
+        // header cut off by the payload, and an end
+        // record cut off by the payload.
+        let local = &zip_bytes[..40];
+        assert_eq!(layer(local), Some("ZIP"));
+        assert_eq!(layer(&zip_bytes[..10]), Some("ZIP"));
+        assert_eq!(layer(b"PK\x05\x06\0\0\0\0\0\0"), Some("ZIP"));
+
+        // Tar header cut off by the payload, and a
+        // complete header with nonzero padding covered
+        // by its checksum.
+        let tar_entry = |name: &str, data: &[u8]| -> Vec<u8> {
+            let mut head = vec![0u8; 512];
+            head[..name.len()].copy_from_slice(name.as_bytes());
+            head[100..108].copy_from_slice(b"0000644\0");
+            head[124..136]
+                .copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+            head[136..148].copy_from_slice(b"00000000000\0");
+            head[156] = b'0';
+            head[257..263].copy_from_slice(b"ustar\0");
+            for b in &mut head[148..156] {
+                *b = b' ';
+            }
+            let sum: u32 = head.iter().map(|b| *b as u32).sum();
+            head[148..156]
+                .copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            let mut out = head;
+            out.extend_from_slice(data);
+            while out.len() % 512 != 0 {
+                out.push(0);
+            }
+            out
+        };
+        let tar1 = tar_entry("one.txt", b"first marker");
+        assert_eq!(layer(&tar1[..200]), Some("tar"));
+        let mut padded = tar1[..512].to_vec();
+        padded[505] = b'J';
+        for b in &mut padded[148..156] {
+            *b = b' ';
+        }
+        let sum: u32 = padded.iter().map(|b| *b as u32).sum();
+        padded[148..156]
+            .copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        assert_eq!(layer(&padded), Some("tar"));
+
+        // LZH level-3 header with a filename extended
+        // header, and one cut off before the chain.
+        let mut lzh3 = vec![0u8; 34];
+        lzh3[0..2].copy_from_slice(&34u16.to_le_bytes());
+        lzh3[2..7].copy_from_slice(b"-lh3-");
+        lzh3[7..11].copy_from_slice(&10u32.to_le_bytes());
+        lzh3[11..15].copy_from_slice(&10u32.to_le_bytes());
+        lzh3[20] = 3;
+        lzh3[24..26].copy_from_slice(&8u16.to_le_bytes());
+        lzh3[26] = 0x01;
+        lzh3[27..32].copy_from_slice(b"a.txt");
+        assert_eq!(layer(&lzh3), Some("LZH"));
+        assert_eq!(layer(&lzh3[..26]), Some("LZH"));
+
+        // ARJ end marker alone, and a header claim cut
+        // off before the first-header-size byte.
+        assert_eq!(layer(&[0x60, 0xea, 0, 0]), Some("ARJ"));
+        assert_eq!(layer(&[0x60, 0xea, 40, 0]), Some("ARJ"));
+
+        // Small .Z stream at the prefix start followed
+        // by junk, a truncated gzip member, and a 7z
+        // signature header cut off by the payload.
+        let mut small_z = vec![0x1f, 0x9d, 0x90, b'A', 0];
+        small_z.extend_from_slice(&[0xff; 16]);
+        assert_eq!(layer(&small_z), Some("z"));
+        let gz = {
+            let mut enc = flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::default(),
+            );
+            enc.write_all(b"hello truncated gzip layer hello")
+                .unwrap();
+            enc.finish().unwrap()
+        };
+        assert_eq!(layer(&gz[..gz.len() - 12]), Some("gzip"));
+        assert_eq!(layer(b"7z\xbc\xaf\x27\x1c"), Some("7z"));
+
+        // UUE: truncated begin claim, a two-digit mode,
+        // and encoded lines with a terminator but no
+        // begin line.
+        assert_eq!(layer(b"begin 644 "), Some("UUE"));
+        assert_eq!(
+            layer(b"begin 64 a.txt\n#0V%T\n`\nend\n"),
+            Some("UUE")
+        );
+        assert_eq!(layer(b"#0V%T\n`\nend\n"), Some("UUE"));
+
+        // ISO descriptor identifier cut off at a sector
+        // start by the payload.
+        let mut iso_prefix = vec![0u8; 32768];
+        iso_prefix.push(1);
+        iso_prefix.extend_from_slice(b"CD0");
+        assert_eq!(layer(&iso_prefix), Some("ISO/UDF"));
+
+        // Concatenated tar inside a compression wrapper:
+        // listing, extraction, and conversion refuse
+        // rather than dropping the second archive, and
+        // salvage reports the repair incomplete.
+        let mut tar_all = tar1.clone();
+        tar_all.extend_from_slice(&[0u8; 1024]);
+        tar_all.extend_from_slice(&tar_entry("two.txt", b"second marker"));
+        tar_all.extend_from_slice(&[0u8; 1024]);
+        let gz_tar = {
+            let mut enc = flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::default(),
+            );
+            enc.write_all(&tar_all).unwrap();
+            enc.finish().unwrap()
+        };
+        let bz_tar = {
+            let mut enc = bzip2::write::BzEncoder::new(
+                Vec::new(),
+                bzip2::Compression::default(),
+            );
+            enc.write_all(&tar_all).unwrap();
+            enc.finish().unwrap()
+        };
+        let xz_tar = {
+            let mut enc =
+                xz2::write::XzEncoder::new(Vec::new(), 6);
+            enc.write_all(&tar_all).unwrap();
+            enc.finish().unwrap()
+        };
+        let zst_tar =
+            zstd::encode_all(&tar_all[..], 3).unwrap();
+        // The same concatenation split across two gzip
+        // members is the same dropped second archive.
+        let gz_two_members = {
+            let member = |data: &[u8]| {
+                let mut enc = flate2::write::GzEncoder::new(
+                    Vec::new(),
+                    flate2::Compression::default(),
+                );
+                enc.write_all(data).unwrap();
+                enc.finish().unwrap()
+            };
+            let mut first = tar1.clone();
+            first.extend_from_slice(&[0u8; 1024]);
+            let mut second = tar_entry("two.txt", b"second marker");
+            second.extend_from_slice(&[0u8; 1024]);
+            [member(&first), member(&second)].concat()
+        };
+        for (name, bytes) in [
+            ("concat.tar", tar_all.clone()),
+            ("concat.tar.gz", gz_tar),
+            ("concat2.tar.gz", gz_two_members),
+            ("concat.tar.bz2", bz_tar),
+            ("concat.tar.xz", xz_tar),
+            ("concat.tar.zst", zst_tar),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, &bytes).unwrap();
+            assert!(list_entry_infos(&path).is_err(), "{name}");
+            let dest = dir.join("out");
+            assert!(extract(&path, dest, true).is_err(), "{name}");
+            let out = dir.join("converted.zip");
+            let _ = fs::remove_file(&out);
+            assert!(convert(&path, &out).is_err(), "{name}");
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{name}");
+            let repaired = dir.join("repaired.zip");
+            let _ = fs::remove_file(&repaired);
+            assert!(
+                repair_salvage(&path, &repaired).is_err(),
+                "{name} salvage incomplete"
+            );
+        }
+
+        // ARJ with no main header converts with its
+        // first entry present.
+        let arj_header = |name: &str, data: &[u8]| -> Vec<u8> {
+            let mut basic = vec![0u8; 30];
+            basic[0] = 30;
+            basic[4] = 0;
+            basic[5] = 0;
+            basic[6] = 0;
+            basic[12..16]
+                .copy_from_slice(&(data.len() as u32).to_le_bytes());
+            basic[16..20]
+                .copy_from_slice(&(data.len() as u32).to_le_bytes());
+            basic[20..24].copy_from_slice(&crc32(data).to_le_bytes());
+            basic.extend_from_slice(name.as_bytes());
+            basic.push(0);
+            basic.push(0);
+            let mut out = vec![0x60, 0xea];
+            out.extend_from_slice(&(basic.len() as u16).to_le_bytes());
+            out.extend_from_slice(&basic);
+            out.extend_from_slice(&crc32(&basic).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        };
+        let mut arj = arj_header("first.txt", b"first marker");
+        arj.extend_from_slice(b"first marker");
+        arj.extend_from_slice(&arj_header("second.txt", b"second"));
+        arj.extend_from_slice(b"second");
+        arj.extend_from_slice(&[0x60, 0xea, 0, 0]);
+        let arj_path = dir.join("no-main.arj");
+        fs::write(&arj_path, &arj).unwrap();
+        let converted = dir.join("arj-converted.zip");
+        convert(&arj_path, &converted).unwrap();
+        let names: Vec<String> = list_entry_infos(&converted)
+            .unwrap()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert_eq!(names, ["first.txt", "second.txt"]);
+
+        // Salvage of a legacy archive with appended
+        // data is incomplete, never a silent success.
+        let uue = dir.join("appended.uue");
+        fs::write(
+            &uue,
+            b"begin 644 a.txt\n#0V%T\n`\nend\nAPPENDED-MARKER\n",
+        )
+        .unwrap();
+        let repaired = dir.join("uue-repaired.zip");
+        assert!(repair_salvage(&uue, &repaired).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn bare_rc_stale_sets_and_duplicate_volumes() {
         let dir = unique_temp_dir("rustrar-bare-dup").unwrap();
         let sub = |name: &str| {
@@ -58860,6 +59684,9 @@ mod tests {
         let mut cab = vec![0u8; 64];
         cab[..4].copy_from_slice(b"MSCF");
         cab[8..12].copy_from_slice(&64u32.to_le_bytes());
+        cab[16..20].copy_from_slice(&36u32.to_le_bytes());
+        cab[24] = 3;
+        cab[25] = 1;
         let mut iso = vec![0u8; 40000];
         iso[32768] = 1;
         iso[32769..32774].copy_from_slice(b"CD001");
@@ -60189,10 +61016,10 @@ mod tests {
             head[8..12]
                 .copy_from_slice(&((36 + zip_bytes.len()) as u32).to_le_bytes());
             head[16..20].copy_from_slice(&36u32.to_le_bytes());
-            head[24] = 1;
-            head[25] = 3;
+            head[24] = 3;
+            head[25] = 1;
             head[26..28].copy_from_slice(&1u16.to_le_bytes());
-            head[28..32].copy_from_slice(&1u32.to_le_bytes());
+            head[28..30].copy_from_slice(&1u16.to_le_bytes());
             v.extend_from_slice(&head);
             v
         };
