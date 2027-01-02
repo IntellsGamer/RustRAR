@@ -296,11 +296,23 @@ struct BitReaderMsb<R: Read> {
     buf: u32,
     bits: u32,
     eof: bool,
+    bytes_read: u64,
 }
 
 impl<R: Read> BitReaderMsb<R> {
     fn new(inner: R) -> Self {
-        Self { inner, buf: 0, bits: 0, eof: false }
+        Self { inner, buf: 0, bits: 0, eof: false, bytes_read: 0 }
+    }
+    /// Bytes the decoded stream actually occupies, rounded
+    /// up to the byte holding its last bit. Bytes past
+    /// this inside a declared compressed size are not
+    /// part of the stream, however the size field counts
+    /// them.
+    fn consumed_ceil(&self) -> u64 {
+        if self.eof {
+            return self.bytes_read;
+        }
+        (self.bytes_read * 8 - self.bits as u64).div_ceil(8)
     }
     fn getbits(&mut self, n: u32) -> io::Result<u32> {
         while self.bits < n {
@@ -314,6 +326,7 @@ impl<R: Read> BitReaderMsb<R> {
                     self.bits += 8;
                 }
                 _ => {
+                    self.bytes_read += 1;
                     self.buf = (self.buf << 8) | b[0] as u32;
                     self.bits += 8;
                 }
@@ -405,11 +418,17 @@ struct BitReaderLsb<R: Read> {
     inner: R,
     buf: u32,
     cnt: u32,
+    bytes_read: u64,
 }
 
 impl<R: Read> BitReaderLsb<R> {
     fn new(inner: R) -> Self {
-        Self { inner, buf: 0, cnt: 0 }
+        Self { inner, buf: 0, cnt: 0, bytes_read: 0 }
+    }
+    /// Bytes the decoded stream occupies, rounded up to
+    /// the byte holding its last bit.
+    fn consumed_ceil(&self) -> u64 {
+        (self.bytes_read * 8 - self.cnt as u64).div_ceil(8)
     }
     fn bits(&mut self, n: u32) -> io::Result<u32> {
         while self.cnt < n {
@@ -417,6 +436,7 @@ impl<R: Read> BitReaderLsb<R> {
             if self.inner.read(&mut b)? == 0 {
                 return Err(bad("truncated Deflate64 stream"));
             }
+            self.bytes_read += 1;
             self.buf |= (b[0] as u32) << self.cnt;
             self.cnt += 8;
         }
@@ -442,7 +462,9 @@ impl<R: Read> BitReaderLsb<R> {
             done += 1;
         }
         if done < out.len() {
-            done += self.inner.read(&mut out[done..])?;
+            let n = self.inner.read(&mut out[done..])?;
+            self.bytes_read += n as u64;
+            done += n;
         }
         Ok(done)
     }
@@ -597,6 +619,13 @@ impl<R: Read> Deflate64Decoder<R> {
         dec.wpos = tail.len() & 0xFFFF;
         dec.produced = tail.len() as u64;
         dec
+    }
+
+    /// Bytes the stream occupies once it has decoded to
+    /// its end, rounded up to the byte holding its last
+    /// bit.
+    fn consumed_ceil(&self) -> u64 {
+        self.br.consumed_ceil()
     }
 
     fn push_byte(&mut self, b: u8) {
@@ -1273,6 +1302,110 @@ pub fn set_files(path: &Path, kind: Kind) -> Vec<std::path::PathBuf> {
     }
 }
 
+/// True when every compressed stream in the archive
+/// decodes whole and accounts for its declared
+/// compressed size: no nonzero bytes sit past a
+/// stream's end inside the size its header declares.
+/// Structural tiling alone cannot see those bytes, and
+/// a rebuild over the archive would drop them with a
+/// success exit, so they make the archive not plain
+/// exactly like a gap between structures. A garbled
+/// ARJ entry without the password cannot be judged
+/// here and does not decide the verdict; callers
+/// holding the password pass it and get the judged
+/// answer. Only the trailing-data verdict decides
+/// here: an entry that does not decode at all (an
+/// unsupported method, a CRC mismatch) already fails
+/// extraction and salvage on its own, and its
+/// structural plainness is the tiling verdict's to
+/// give.
+pub fn compressed_content_clean(
+    path: &Path,
+    kind: Kind,
+    password: Option<&str>,
+) -> bool {
+    if !matches!(kind, Kind::Cab | Kind::Arj | Kind::Lzh) {
+        return true;
+    }
+    let Ok(entries) = parse(path, kind) else {
+        return false;
+    };
+    if kind == Kind::Cab {
+        // Decode each folder once, however many entries
+        // share it.
+        let mut seen: Vec<String> = Vec::new();
+        for entry in &entries {
+            let DataRef::Cab { folder, missing, .. } = &entry.data else {
+                return false;
+            };
+            let Some(folder) = folder else {
+                let _ = missing;
+                return false;
+            };
+            let key = format!(
+                "{}:{:?}",
+                folder.compression,
+                folder
+                    .segments
+                    .iter()
+                    .map(|s| format!(
+                        "{}:{}:{}",
+                        s.path.display(),
+                        s.data_offset,
+                        s.blocks
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            let Ok(blocks) = cab_blocks(folder) else {
+                return false;
+            };
+            let span: u64 = blocks.iter().map(|(_, n)| *n as u64).sum();
+            if let Err(e) = cab_copy(folder, 0, span, &mut io::sink(), true) {
+                if is_trailing_data_error(&e) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    for entry in &entries {
+        if kind == Kind::Arj
+            && password.is_none()
+            && matches!(&entry.data, DataRef::Arj { pieces, .. }
+                if pieces.iter().any(|piece| piece.garbled))
+        {
+            continue;
+        }
+        let result = match kind {
+            Kind::Arj => arj_copy(entry, &mut io::sink(), password, true),
+            Kind::Lzh => lzh_copy(path, entry, &mut io::sink(), true),
+            _ => unreachable!(),
+        };
+        if let Err(e) = result {
+            if is_trailing_data_error(&e) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// True for the strict-decode errors that name bytes
+/// past a stream's end inside its declared size, as
+/// opposed to a stream that simply does not decode.
+fn is_trailing_data_error(error: &io::Error) -> bool {
+    let message = error.to_string();
+    message.contains("past the compressed stream")
+        || message.contains("past the deflate stream")
+        || message.contains("past its declared size")
+        || message.contains("behind a zero-size block")
+        || message.contains("pad byte carries data")
+}
+
 pub fn plain_archive(path: &Path, kind: Kind) -> bool {
     let Ok(file_len) = std::fs::metadata(path).map(|m| m.len()) else {
         return false;
@@ -1289,6 +1422,7 @@ pub fn plain_archive(path: &Path, kind: Kind) -> bool {
                         && one.i_cabinet == 0
                         && cab_tiles(path, &one)
                 })
+                && compressed_content_clean(path, kind, None)
         }
         Kind::Arj => {
             parse(path, kind).is_ok()
@@ -1302,10 +1436,12 @@ pub fn plain_archive(path: &Path, kind: Kind) -> bool {
                             .iter()
                             .all(|(_, flags)| flags & 0x0c == 0)
                 })
+                && compressed_content_clean(path, kind, None)
         }
         Kind::Lzh => {
             lzh_parse_with_end(path)
                 .is_ok_and(|(_, end, tiled)| tiled && end == file_len)
+                && compressed_content_clean(path, kind, None)
         }
         Kind::Uue => uue_parse_with_end(path)
             .is_ok_and(|(_, end, tiled)| tiled && end == file_len),
@@ -1437,10 +1573,20 @@ fn cab_tiles(path: &Path, one: &CabOne) -> bool {
         // Compression type and its window field in a
         // form the decoder accepts.
         let window = ((folder.compression >> 8) & 0x1f) as u32;
+        // Bits outside the type, the Quantum level, and
+        // the window field name nothing a decoder reads;
+        // a nonzero claim there is field content a
+        // rebuild would silently drop.
         let form_ok = match folder.compression & 0x000f {
             0 | 1 => folder.compression >> 4 == 0,
-            2 => (10..=21).contains(&window),
-            3 => (15..=21).contains(&window),
+            2 => {
+                (10..=21).contains(&window)
+                    && folder.compression & 0xe000 == 0
+            }
+            3 => {
+                (15..=21).contains(&window)
+                    && folder.compression & 0xe0f0 == 0
+            }
             _ => false,
         };
         if !form_ok {
@@ -2119,10 +2265,10 @@ fn copy_parsed(
                     missing.as_deref().unwrap_or("(unknown)")
                 ))
             })?;
-            cab_copy(folder, *offset, entry.info.size, out)?
+            cab_copy(folder, *offset, entry.info.size, out, false)?
         }
-        (DataRef::Arj { .. }, _) => arj_copy(entry, out, password)?,
-        (DataRef::Lzh { .. }, _) => lzh_copy(path, entry, out)?,
+        (DataRef::Arj { .. }, _) => arj_copy(entry, out, password, false)?,
+        (DataRef::Lzh { .. }, _) => lzh_copy(path, entry, out, false)?,
         (DataRef::Uue { start, end, base64 }, _) => uue_copy(path, *start, *end, *base64, out)?,
         (DataRef::Z, _) => {
             let mut reader = z_reader(path)?;
@@ -2758,11 +2904,23 @@ fn cab_blocks(folder: &CabFolderRef) -> io::Result<Vec<(Vec<u8>, u16)>> {
     Ok(blocks)
 }
 
+/// True when bytes past a decoder's consumed length
+/// inside a declared compressed size carry nonzero
+/// content. Zero bytes there are alignment padding; a
+/// nonzero byte is data no entry accounts for, and a
+/// rebuild would drop it without a word.
+fn trailing_nonzero(bytes: &[u8], consumed: u64) -> bool {
+    bytes
+        .get(consumed as usize..)
+        .is_some_and(|tail| tail.iter().any(|b| *b != 0))
+}
+
 fn cab_copy(
     folder: &CabFolderRef,
     offset: u64,
     size: u64,
     out: &mut dyn Write,
+    strict: bool,
 ) -> io::Result<u64> {
     let blocks = cab_blocks(folder)?;
     let total_uncomp: u64 = blocks.iter().map(|(_, n)| *n as u64).sum();
@@ -2776,6 +2934,12 @@ fn cab_copy(
             for (payload, cb_uncomp) in &blocks {
                 if payload.len() < *cb_uncomp as usize {
                     return Err(corrupt(Kind::Cab, "stored block shorter than declared"));
+                }
+                if strict && trailing_nonzero(payload, *cb_uncomp as u64) {
+                    return Err(corrupt(
+                        Kind::Cab,
+                        "stored block carries data past its declared size",
+                    ));
                 }
                 sink.write_all(&payload[..*cb_uncomp as usize])?;
             }
@@ -2803,6 +2967,14 @@ fn cab_copy(
                 if chunk.len() != *cb_uncomp as usize {
                     return Err(corrupt(Kind::Cab, "MSZIP block size mismatch"));
                 }
+                if strict
+                    && trailing_nonzero(payload, 2 + decoder.consumed_ceil())
+                {
+                    return Err(corrupt(
+                        Kind::Cab,
+                        "MSZIP block carries data past the deflate stream",
+                    ));
+                }
                 sink.write_all(&chunk)?;
                 history.extend_from_slice(&chunk);
                 if history.len() > 32768 {
@@ -2819,7 +2991,19 @@ fn cab_copy(
                 ));
             }
             let stream: Vec<u8> = blocks.iter().flat_map(|(p, _)| p.iter().copied()).collect();
-            lzx_decompress(&stream, window_bits, total_uncomp, &mut sink)?;
+            let consumed = lzx_decompress(
+                &stream,
+                window_bits,
+                total_uncomp,
+                &mut sink,
+                strict,
+            )?;
+            if strict && trailing_nonzero(&stream, consumed) {
+                return Err(corrupt(
+                    Kind::Cab,
+                    "LZX folder carries data past the compressed stream",
+                ));
+            }
         }
         2 => {
             // Quantum: window exponent in bits 8-12, level in
@@ -2835,7 +3019,12 @@ fn cab_copy(
             }
             let mut decoder = QuantumDecoder::new(window_bits);
             for (payload, cb_uncomp) in &blocks {
-                decoder.decode_frame(payload, *cb_uncomp as u64, &mut sink)?;
+                decoder.decode_frame(
+                    payload,
+                    *cb_uncomp as u64,
+                    &mut sink,
+                    strict,
+                )?;
             }
         }
         other => {
@@ -2999,8 +3188,15 @@ impl QuantumDecoder {
         payload: &[u8],
         out_size: u64,
         sink: &mut SkipTake,
+        strict: bool,
     ) -> io::Result<()> {
         if out_size == 0 {
+            if strict && payload.iter().any(|b| *b != 0) {
+                return Err(corrupt(
+                    Kind::Cab,
+                    "Quantum frame carries data behind a zero-size block",
+                ));
+            }
             return Ok(());
         }
         let mut bits = QuantumBits { data: payload, pos: 0 };
@@ -3106,6 +3302,14 @@ impl QuantumDecoder {
         // a truncated stream.
         if bits.pos > payload.len() * 8 + 16 {
             return Err(corrupt(Kind::Cab, "truncated Quantum frame"));
+        }
+        if strict
+            && trailing_nonzero(payload, (bits.pos as u64).div_ceil(8))
+        {
+            return Err(corrupt(
+                Kind::Cab,
+                "Quantum frame carries data past the compressed stream",
+            ));
         }
         Ok(())
     }
@@ -3274,7 +3478,8 @@ fn lzx_decompress(
     window_bits: u32,
     expected: u64,
     out: &mut dyn Write,
-) -> io::Result<()> {
+    strict: bool,
+) -> io::Result<u64> {
     let slots = LZX_POSITION_SLOTS[(window_bits - 15) as usize];
     let main_symbols = 256 + slots * 8;
     let mut position_base = [0u32; 50];
@@ -3406,6 +3611,19 @@ fn lzx_decompress(
                         return Err(corrupt(Kind::Cab, "LZX uncompressed block split"));
                     }
                     br.read_raw(&mut buf[..n])?;
+                    // An odd final chunk is followed by a
+                    // pad byte the stream does not read;
+                    // nonzero content there is unaccounted
+                    // data, not alignment.
+                    if strict
+                        && n % 2 == 1
+                        && stream.get(br.pos - 1).is_some_and(|b| *b != 0)
+                    {
+                        return Err(corrupt(
+                            Kind::Cab,
+                            "LZX pad byte carries data",
+                        ));
+                    }
                     for &byte in &buf[..n] {
                         state.emit(byte, out)?;
                     }
@@ -3421,7 +3639,12 @@ fn lzx_decompress(
         }
     }
     state.flush_frame(out)?;
-    Ok(())
+    // Bytes loaded into the bit reader minus the bits
+    // still buffered unread, rounded up to the byte
+    // holding the stream's last bit.
+    let loaded_bits = (br.pos as u64).saturating_mul(8);
+    let consumed_bits = loaded_bits.saturating_sub(br.bits as u64);
+    Ok(consumed_bits.div_ceil(8).min(stream.len() as u64))
 }
 
 // ---- ARJ ----
@@ -3431,37 +3654,67 @@ fn lzx_decompress(
 /// header size and a matching header CRC.
 fn arj_offset(path: &Path) -> Option<u64> {
     let mut file = File::open(path).ok()?;
-    let mut data = vec![0u8; 1 << 20];
-    let n = file.read(&mut data).ok()?;
-    data.truncate(n);
     // Candidate validation budget: each candidate costs a
     // CRC over up to 2600 bytes, so a prefix packed with
-    // forged candidates would otherwise amplify this
-    // 1 MiB scan into far more work than the scan itself.
-    // Past the budget the search fails closed (no offset)
-    // rather than judging candidates without bound.
+    // forged candidates would otherwise amplify the scan
+    // into far more work than the scan itself. Past the
+    // budget the search fails closed (no offset) rather
+    // than judging candidates without bound. The scan
+    // itself covers the whole file in chunks: a payload
+    // behind a stub larger than one chunk is still the
+    // archive, and stopping at a fixed window would
+    // report it absent.
+    const OVERLAP: usize = 4 + 2600 + 4;
     let mut validations = 0u32;
-    let mut i = 0;
-    while i + 4 <= data.len() {
-        if data[i] == 0x60 && data[i + 1] == 0xea {
-            let basic_size = u16le(&data[i + 2..i + 4]) as usize;
-            if (30..=2600).contains(&basic_size)
-                && i + 4 + basic_size + 4 <= data.len()
-            {
-                validations += 1;
-                if validations > 4096 {
-                    return None;
-                }
-                if crc32(&data[i + 4..i + 4 + basic_size])
-                    == u32le(&data[i + 4 + basic_size..i + 8 + basic_size])
+    let mut base: u64 = 0;
+    let mut tail: Vec<u8> = Vec::new();
+    loop {
+        let mut chunk = vec![0u8; 1 << 20];
+        let n = file.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        chunk.truncate(n);
+        let final_chunk = n < (1 << 20);
+        let mut data = tail.clone();
+        data.extend_from_slice(&chunk);
+        let data_base = base - tail.len() as u64;
+        // Candidates starting in the overlap tail are
+        // judged again with the next chunk, where their
+        // whole header fits; judging them here too would
+        // spend the validation budget twice on one claim.
+        let judge_end = if final_chunk {
+            data.len()
+        } else {
+            data.len().saturating_sub(OVERLAP)
+        };
+        let mut i = 0;
+        while i + 4 <= data.len() && i < judge_end {
+            if data[i] == 0x60 && data[i + 1] == 0xea {
+                let basic_size = u16le(&data[i + 2..i + 4]) as usize;
+                if (30..=2600).contains(&basic_size)
+                    && i + 4 + basic_size + 4 <= data.len()
                 {
-                    return Some(i as u64);
+                    validations += 1;
+                    if validations > 4096 {
+                        return None;
+                    }
+                    if crc32(&data[i + 4..i + 4 + basic_size])
+                        == u32le(&data[i + 4 + basic_size..i + 8 + basic_size])
+                    {
+                        return Some(data_base + i as u64);
+                    }
                 }
             }
+            i += 1;
         }
-        i += 1;
+        if final_chunk {
+            return None;
+        }
+        let keep = OVERLAP.min(data.len());
+        tail = data[data.len() - keep..].to_vec();
+        base += n as u64;
     }
-    None
 }
 
 struct ArjOne {
@@ -3825,6 +4078,7 @@ fn arj_copy(
     entry: &Parsed,
     out: &mut dyn Write,
     password: Option<&str>,
+    strict: bool,
 ) -> io::Result<u64> {
     let DataRef::Arj { pieces, missing } = &entry.data else {
         return Err(bad("internal error: ARJ entry expected"));
@@ -3837,7 +4091,7 @@ fn arj_copy(
     }
     let mut total = 0u64;
     for piece in pieces {
-        total += arj_copy_piece(entry, piece, out, password)?;
+        total += arj_copy_piece(entry, piece, out, password, strict)?;
     }
     Ok(total)
 }
@@ -3847,8 +4101,9 @@ fn arj_copy_piece(
     piece: &ArjPiece,
     out: &mut dyn Write,
     password: Option<&str>,
+    strict: bool,
 ) -> io::Result<u64> {
-    if piece.size == 0 {
+    if piece.size == 0 && !strict {
         return Ok(0);
     }
     // Read the compressed piece (bounded by the header) so a
@@ -3887,7 +4142,7 @@ fn arj_copy_piece(
             if piece.comp != piece.size {
                 return Err(corrupt(Kind::Arj, "stored entry size mismatch"));
             }
-            write_chunk(&data, out)
+            write_chunk(&data, out).map(|_| piece.comp)
         }
         // Methods 1-3 share the static-Huffman LZSS coding
         // (510 character/length symbols, 17 position symbols,
@@ -3895,7 +4150,7 @@ fn arj_copy_piece(
         // encoder search effort, which does not change the
         // bitstream grammar.
         1..=3 => static_huffman_decode(
-            io::Cursor::new(data),
+            io::Cursor::new(data.as_slice()),
             Kind::Arj,
             16,
             piece.size,
@@ -3913,14 +4168,23 @@ fn arj_copy_piece(
             )))
         }
     };
-    if let Err(e) = decode_result {
-        if piece.garbled {
-            return Err(crate::bad_password(format!(
-                "wrong password: decryption of {} failed ({e})",
-                entry.info.name
-            )));
+    let consumed = match decode_result {
+        Ok(consumed) => consumed,
+        Err(e) => {
+            if piece.garbled {
+                return Err(crate::bad_password(format!(
+                    "wrong password: decryption of {} failed ({e})",
+                    entry.info.name
+                )));
+            }
+            return Err(e);
         }
-        return Err(e);
+    };
+    if strict && trailing_nonzero(&data, consumed) {
+        return Err(corrupt(
+            Kind::Arj,
+            "entry carries data past the compressed stream",
+        ));
     }
     if crc.finish() != piece.crc {
         if piece.garbled {
@@ -3951,7 +4215,7 @@ fn arj_method4_decode(
     data: &[u8],
     size: u64,
     write: &mut dyn FnMut(&[u8]) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<u64> {
     struct Bits<'a> {
         data: &'a [u8],
         pos: usize,
@@ -4030,7 +4294,7 @@ fn arj_method4_decode(
     if !chunk.is_empty() {
         write(&chunk)?;
     }
-    Ok(())
+    Ok((bits.pos as u64).div_ceil(8))
 }
 
 // ---- LZH ----
@@ -4369,12 +4633,18 @@ fn lzh_ext_headers(
     Ok((pos - start, name, dir, crc, mtime, mode, accounted))
 }
 
-fn lzh_copy(path: &Path, entry: &Parsed, out: &mut dyn Write) -> io::Result<u64> {
+fn lzh_copy(
+    path: &Path,
+    entry: &Parsed,
+    out: &mut dyn Write,
+    strict: bool,
+) -> io::Result<u64> {
     let DataRef::Lzh { offset, comp, method, crc16 } = entry.data else {
         return Err(bad("internal error: LZH entry expected"));
     };
     let method_str = String::from_utf8_lossy(&method).into_owned();
     let mut file = File::open(path)?;
+    let mut tail_file = file.try_clone()?;
     file.seek(SeekFrom::Start(offset))?;
     let reader = file.take(comp);
     let mut crc: u16 = 0;
@@ -4385,7 +4655,7 @@ fn lzh_copy(path: &Path, entry: &Parsed, out: &mut dyn Write) -> io::Result<u64>
         total += chunk.len() as u64;
         Ok(())
     };
-    match &method {
+    let consumed = match &method {
         b"-lh0-" | b"-lz4-" => {
             let mut reader = reader;
             let mut buf = [0u8; 65536];
@@ -4396,6 +4666,7 @@ fn lzh_copy(path: &Path, entry: &Parsed, out: &mut dyn Write) -> io::Result<u64>
                 }
                 write_chunk(&buf[..n], out)?;
             }
+            comp
         }
         b"-lh4-" | b"-lh5-" | b"-lh6-" | b"-lh7-" => {
             let dicbit = match &method {
@@ -4406,20 +4677,42 @@ fn lzh_copy(path: &Path, entry: &Parsed, out: &mut dyn Write) -> io::Result<u64>
             };
             static_huffman_decode(reader, Kind::Lzh, dicbit, entry.info.size, &mut |chunk| {
                 write_chunk(chunk, out)
-            })?;
+            })?
         }
         b"-lh1-" | b"-lh2-" | b"-lh3-" => {
             old_lzh_decode(reader, &method, entry.info.size, &mut |chunk| {
                 write_chunk(chunk, out)
-            })?;
+            })?
         }
-        b"-lhd-" => return Ok(0),
+        b"-lhd-" => 0,
         _ => {
             return Err(bad(format!(
                 "LZH method {method_str} for {} is not supported (stored -lh0-, -lh1- to -lh3- and static-Huffman -lh4- to -lh7- are)",
                 entry.info.name
             )))
         }
+    };
+    if strict && consumed < comp {
+        // Bytes inside the declared compressed size past
+        // the stream's end are not entry data; nonzero
+        // content there is dropped by a rebuild.
+        let mut at = offset + consumed;
+        let end = offset + comp;
+        let mut buf = [0u8; 65536];
+        while at < end {
+            let want = ((end - at) as usize).min(buf.len());
+            read_at(&mut tail_file, at, &mut buf[..want])?;
+            if buf[..want].iter().any(|b| *b != 0) {
+                return Err(corrupt(
+                    Kind::Lzh,
+                    "entry carries data past the compressed stream",
+                ));
+            }
+            at += want as u64;
+        }
+    }
+    if &method == b"-lhd-" {
+        return Ok(total);
     }
     if let Some(expected) = crc16 {
         if crc != expected {
@@ -4437,7 +4730,7 @@ fn static_huffman_decode<R: Read>(
     dicbit: u32,
     expected: u64,
     emit: &mut dyn FnMut(&[u8]) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<u64> {
     const NC: usize = 510;
     const NT: usize = 19;
     let np = (dicbit + 1) as usize;
@@ -4570,7 +4863,7 @@ fn static_huffman_decode<R: Read>(
     if !out_buf.is_empty() {
         emit(&out_buf)?;
     }
-    Ok(())
+    Ok(br.consumed_ceil())
 }
 
 /// Fixed position-code lengths of the old LZH methods.
@@ -5014,9 +5307,9 @@ fn old_lzh_decode<R: Read>(
     method: &[u8; 5],
     expected: u64,
     emit: &mut dyn FnMut(&[u8]) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<u64> {
     let mut br = BitReaderMsb::new(reader);
-    match method {
+    let result = match method {
         b"-lh1-" | b"-lh2-" => {
             let (dicbit, n_max, maxmatch) = if method == b"-lh1-" {
                 (12, 314, 60)
@@ -5101,7 +5394,9 @@ fn old_lzh_decode<R: Read>(
             }
             ring.finish(emit)
         }
-    }
+    };
+    result?;
+    Ok(br.consumed_ceil())
 }
 
 fn read_lh3_tree<R: Read>(
@@ -9775,6 +10070,105 @@ mod tests {
         ]);
         let path = temp_file("endian.iso", &image);
         assert!(list(&path, Kind::Iso).is_err());
+    }
+
+    #[test]
+    fn compressed_trailing_junk_inside_declared_size_is_not_plain() {
+        // Junk past a compressed stream's end but inside
+        // the declared compressed size lists and extracts
+        // cleanly, yet no entry accounts for it: the
+        // archive is not plain, so a rebuild refuses or
+        // reports incomplete instead of dropping it with
+        // a success exit. Zero padding there is alignment
+        // and stays plain.
+        let payload = b"hello hello hello world, compressible payload";
+        // CAB MSZIP block with junk after the deflate
+        // stream, counted in the block's data size.
+        let clean_block = mszip_block(payload, &[]);
+        let clean_payload = clean_block[8..].to_vec();
+        for (label, tail, plain) in [
+            ("junk", b"JUNKJUNK".as_slice(), false),
+            ("zero", b"\0\0\0\0".as_slice(), true),
+        ] {
+            let mut block_payload = clean_payload.clone();
+            block_payload.extend_from_slice(tail);
+            let cab = build_cab(
+                &[(1, vec![cab_block(&block_payload, payload.len() as u16)])],
+                &[("a.txt", payload.len() as u32, 0, 0)],
+            );
+            let path = temp_file(&format!("mszip-{label}.cab"), &cab);
+            assert_eq!(copy_bytes(&path, Kind::Cab, 0).unwrap(), payload);
+            assert_eq!(plain_archive(&path, Kind::Cab), plain, "cab {label}");
+        }
+        // ARJ method 1 with junk after the Huffman stream,
+        // counted in the entry's compressed size.
+        let symbols: Vec<(Option<u8>, usize, usize)> =
+            payload.iter().map(|&b| (Some(b), 0, 0)).collect();
+        let clean_comp = arj_encode(&symbols);
+        for (label, tail, plain) in [
+            ("junk", b"JUNKJUNK".as_slice(), false),
+            ("zero", b"\0\0\0\0".as_slice(), true),
+        ] {
+            let mut comp = clean_comp.clone();
+            comp.extend_from_slice(tail);
+            let mut arj = arj_header("test.arj", 0, 2, 0, 0, 0, 0);
+            arj.extend_from_slice(&arj_header(
+                "a.txt",
+                1,
+                0,
+                0,
+                comp.len() as u32,
+                payload.len() as u32,
+                crc32(payload),
+            ));
+            arj.extend_from_slice(&comp);
+            arj.extend_from_slice(&[0x60, 0xea, 0, 0]);
+            let path = temp_file(&format!("method1-{label}.arj"), &arj);
+            assert_eq!(copy_bytes(&path, Kind::Arj, 0).unwrap(), payload);
+            assert_eq!(plain_archive(&path, Kind::Arj), plain, "arj {label}");
+        }
+        // An ARJ payload behind a stub larger than the
+        // scan chunk is still found and listed; the stub
+        // keeps it from being plain.
+        {
+            let mut arj = vec![0u8; (1 << 20) + 100];
+            arj.extend_from_slice(&arj_header("test.arj", 0, 2, 0, 0, 0, 0));
+            arj.extend_from_slice(&arj_header(
+                "a.txt",
+                0,
+                0,
+                0,
+                payload.len() as u32,
+                payload.len() as u32,
+                crc32(payload),
+            ));
+            arj.extend_from_slice(payload);
+            arj.extend_from_slice(&[0x60, 0xea, 0, 0]);
+            let path = temp_file("big-stub.arj", &arj);
+            assert_eq!(copy_bytes(&path, Kind::Arj, 0).unwrap(), payload);
+            assert!(!plain_archive(&path, Kind::Arj));
+        }
+        // LZH -lh5- with junk after the Huffman stream,
+        // counted in the entry's compressed size.
+        let clean_comp = lh5_encode(&symbols);
+        for (label, tail, plain) in [
+            ("junk", b"JUNKJUNK".as_slice(), false),
+            ("zero", b"\0\0\0\0".as_slice(), true),
+        ] {
+            let mut comp = clean_comp.clone();
+            comp.extend_from_slice(tail);
+            let mut lzh = lzh_level0(
+                b"-lh5-",
+                "a.txt",
+                &comp,
+                payload.len() as u32,
+                crc16_lha_update(0, payload),
+            );
+            lzh.push(0);
+            let path = temp_file(&format!("lh5-{label}.lzh"), &lzh);
+            assert_eq!(copy_bytes(&path, Kind::Lzh, 0).unwrap(), payload);
+            assert_eq!(plain_archive(&path, Kind::Lzh), plain, "lzh {label}");
+        }
     }
 
     #[test]

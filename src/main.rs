@@ -31177,11 +31177,28 @@ fn copy_to_spool<R: Read + ?Sized, W: Write + ?Sized>(
     }
 }
 
-fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
-    salvage_output_guard(out_path)?;
+/// Every existing file a repair of `path` may read:
+/// the named file, its volume parts, and the set
+/// neighbours a legacy container chains to (the next
+/// cabinet, the following ARJ volumes). An output
+/// naming any of them would destroy input the repair
+/// still needs, so every repair route protects the
+/// whole list, not only the named file.
+fn repair_input_files(path: &Path) -> Vec<PathBuf> {
     let mut inputs = vec![path.to_path_buf()];
     inputs.extend(rar_repair_parts(path));
     inputs.extend(existing_volume_files(path));
+    if let Ok(Format::Legacy(kind)) = detect(path) {
+        inputs.extend(legacy::set_files(path, kind));
+    }
+    inputs.sort();
+    inputs.dedup();
+    inputs
+}
+
+fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
+    salvage_output_guard(out_path)?;
+    let inputs = repair_input_files(path);
     if inputs.iter().any(|p| same_path(p, out_path)) {
         return Err(bad(
             "repair output must differ from the input archive; choose another output name",
@@ -31246,7 +31263,12 @@ fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
                 ));
             }
             if legacy::parses(path, kind)
-                && !legacy::plain_archive(path, kind)
+                && (!legacy::plain_archive(path, kind)
+                    || !legacy::compressed_content_clean(
+                        path,
+                        kind,
+                        password().as_deref(),
+                    ))
             {
                 return Some(
                     "data around the archive (appended bytes, a stub or wrapper, set neighbours, or unaccounted internal ranges) is not recovered"
@@ -31586,9 +31608,7 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
         // Every part of the input set is protected, not only
         // the named first part: salvaging over a sibling volume
         // destroys input the repair still needs.
-        let mut inputs = vec![path.to_path_buf()];
-        inputs.extend(rar_repair_parts(path));
-        inputs.extend(existing_volume_files(path));
+        let inputs = repair_input_files(path);
         if !out.is_dir() && inputs.iter().any(|p| same_path(p, out)) {
             return Err(bad(
                 "repair output must differ from the input archive; choose another output name",
@@ -31649,9 +31669,7 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
         None => default_out,
     };
     {
-        let mut inputs = vec![path.to_path_buf()];
-        inputs.extend(rar_repair_parts(path));
-        inputs.extend(existing_volume_files(path));
+        let inputs = repair_input_files(path);
         if inputs.iter().any(|p| same_path(p, &out_path)) {
             return Err(bad(
                 "repair output must differ from the input archive; choose another output name",
@@ -32912,7 +32930,13 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
                     "convert in place would drop the {tree} tree of this image; convert to a different output instead"
                 )));
             }
-            if !legacy::plain_archive(&input_abs, kind) {
+            if !legacy::plain_archive(&input_abs, kind)
+                || !legacy::compressed_content_clean(
+                    &input_abs,
+                    kind,
+                    password().as_deref(),
+                )
+            {
                 return Err(bad(&format!(
                     "convert in place would drop data around the archive in {} (appended bytes, a stub or wrapper, set neighbours, or an alternate tree); convert to a different output first",
                     input.display()
@@ -32945,7 +32969,12 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
                     "warning: convert lists only one directory tree of this image; the {tree} tree is not converted"
                 );
             } else if legacy::parses(&input_abs, kind)
-                && !legacy::plain_archive(&input_abs, kind)
+                && (!legacy::plain_archive(&input_abs, kind)
+                    || !legacy::compressed_content_clean(
+                        &input_abs,
+                        kind,
+                        password().as_deref(),
+                    ))
             {
                 eprintln!(
                     "warning: convert does not carry data around the archive in {} (appended bytes, a stub or wrapper, set neighbours, or unaccounted internal ranges)",
@@ -33052,8 +33081,17 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
     // different destination. Converting onto one of its
     // own parts, or onto the set's base name beside the
     // parts, would leave the rest of the set stale beside
-    // a single archive that no longer matches it.
-    let input_parts = volume_sibling_parts(&input_abs);
+    // a single archive that no longer matches it. A
+    // legacy set's neighbours (the next cabinet, the
+    // following ARJ volumes) are parts in the same sense.
+    let mut input_parts = volume_sibling_parts(&input_abs);
+    if let Ok(Format::Legacy(kind)) = detect(&input_abs) {
+        for part in legacy::set_files(&input_abs, kind) {
+            if !input_parts.contains(&part) {
+                input_parts.push(part);
+            }
+        }
+    }
     let input_is_set = input_parts.len() > 1
         || is_volume_set(&input_abs)
         || volume_parts(&input_abs).is_some();
@@ -37454,10 +37492,15 @@ fn tar_header_plausible(head: &[u8]) -> bool {
     if head.iter().all(|b| *b == 0) {
         return false;
     }
-    // The magic area names the variant: ustar, zero in
-    // pre-ustar headers, or another text magic an
-    // encoder variant writes there. The checksum and
-    // numeric fields below are the structural claim.
+    // The magic area names the variant: a text magic and
+    // its version field, zero in pre-ustar headers, or
+    // another text magic an encoder variant writes
+    // there. The version sits after the magic's NUL
+    // terminator in the POSIX form and inside the magic
+    // field in the GNU form, so bytes after the first
+    // NUL are version text or zero padding, not a
+    // disqualifier. The checksum and numeric fields
+    // below are the structural claim.
     let magic_end = head[257..265]
         .iter()
         .position(|b| *b == 0)
@@ -37467,7 +37510,9 @@ fn tar_header_plausible(head: &[u8]) -> bool {
             && head[257..257 + magic_end]
                 .iter()
                 .all(|b| (0x20..0x7f).contains(b))
-            && head[257 + magic_end..265].iter().all(|b| *b == 0));
+            && head[257 + magic_end..265]
+                .iter()
+                .all(|b| *b == 0 || (0x20..0x7f).contains(b)));
     if !magic_ok {
         return false;
     }
@@ -37652,7 +37697,9 @@ fn damaged_executable(head: &[u8]) -> bool {
 fn expensive_container_candidate(rest: &[u8]) -> bool {
     rest.starts_with(b"070701")
         || rest.starts_with(b"070702")
+        || rest.starts_with(b"070707")
         || rest.starts_with(b"!<arch>\n")
+        || rest.starts_with(b"!<thin>\n")
         || rest.starts_with(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
         || rest.starts_with(&[0xed, 0xab, 0xee, 0xdb])
 }
@@ -37684,11 +37731,59 @@ fn container_signature(rest: &[u8]) -> Option<&'static str> {
     }
     // ar: global magic plus a member header ending in
     // the backtick-newline terminator at a fixed offset.
+    // The thin form carries the same member headers
+    // under its own magic.
     if rest.len() >= 68
-        && rest.starts_with(b"!<arch>\n")
+        && (rest.starts_with(b"!<arch>\n")
+            || rest.starts_with(b"!<thin>\n"))
         && &rest[66..68] == b"`\n"
     {
         return Some("ar");
+    }
+    // cpio old ASCII form: the 76-byte header is octal
+    // text behind its own magic.
+    if rest.len() >= 76
+        && rest.starts_with(b"070707")
+        && rest[6..76]
+            .iter()
+            .all(|b| (b'0'..=b'7').contains(b))
+    {
+        return Some("cpio");
+    }
+    // cpio old binary form: magic, then short fields
+    // whose mode names a file type and whose name size
+    // and link count are nonzero.
+    if rest.len() >= 26
+        && rest[0..2] == [0xc7, 0x71]
+        && u16le(rest, 6) & 0o170000 != 0
+        && u16le(rest, 12) > 0
+        && u16le(rest, 20) > 0
+    {
+        return Some("cpio");
+    }
+    // lzip: magic, format version, coded dictionary
+    // size byte.
+    if rest.len() >= 6
+        && rest.starts_with(b"LZIP")
+        && rest[4] == 1
+        && rest[5] & 0xe0 == 0
+    {
+        return Some("lzip");
+    }
+    // Snappy framing: the stream identifier chunk is a
+    // fixed ten-byte claim.
+    if rest.starts_with(&[
+        0xff, 0x06, 0x00, 0x00, b's', b'N', b'a', b'P', b'p', b'Y',
+    ]) {
+        return Some("snappy");
+    }
+    // LZ4 legacy frame: magic plus a block size claim.
+    if rest.len() >= 8
+        && rest.starts_with(&[0x02, 0x21, 0x4c, 0x18])
+        && u32le(rest, 4) > 0
+        && u32le(rest, 4) <= 8 * 1024 * 1024
+    {
+        return Some("lz4");
     }
     // SquashFS: magic, a power-of-two block size whose
     // log2 agrees, and the 4.0 format version.
@@ -48021,7 +48116,10 @@ fn partial_magic_layer(rest: &[u8], whole_prefix: bool) -> Option<&'static str> 
         (&[0x60, 0xea], "ARJ"),
         (b"070701", "cpio"),
         (b"070702", "cpio"),
+        (b"070707", "cpio"),
         (b"!<arch>\n", "ar"),
+        (b"!<thin>\n", "ar"),
+        (b"LZIP", "lzip"),
         (
             &[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1],
             "OLE compound file",
@@ -48510,7 +48608,7 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                 let local = rest.starts_with(b"PK\x03\x04");
                 let central = rest.starts_with(b"PK\x01\x02");
                 let plausible = if local || central {
-                    let (ver_at, method_at, name_len_at, extra_len_at) =
+                    let (ver_at, _method_at, name_len_at, extra_len_at) =
                         if local { (4, 8, 26, 28) } else { (6, 10, 28, 30) };
                     let field = |at: usize| -> Option<u16> {
                         rest.get(at..at + 2)
@@ -48518,24 +48616,32 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                     };
                     let version_ok = field(ver_at)
                         .is_none_or(|v| v & 0xff <= 63);
-                    let method_ok = field(method_at).is_none_or(|m| {
-                        matches!(
-                            m,
-                            0 | 1 | 6 | 8 | 9 | 12 | 14 | 93 | 95 | 98
-                        )
-                    });
+                    // Every assigned method counts, and an
+                    // unassigned one is a damaged layer's
+                    // claim rather than proof of a literal:
+                    // the signature, version, and name
+                    // shape are the structural claim.
+                    let method_ok = true;
                     let name_len = field(name_len_at);
                     let name_ok = match name_len {
                         Some(0) => false,
-                        Some(n) if n > 4096 => false,
                         Some(n) => {
                             let name_at = extra_len_at + 2;
                             let avail =
                                 rest.len().saturating_sub(name_at);
                             let take = (n as usize).min(avail);
-                            rest[name_at..name_at + take]
-                                .iter()
-                                .all(|b| *b >= 0x20 && *b != 0x7f)
+                            // A name the payload boundary
+                            // cuts off is judged by the
+                            // bytes that fit; a complete
+                            // name with no bytes in the
+                            // prefix is not a claim.
+                            take > 0
+                                && rest[name_at..name_at + take]
+                                    .iter()
+                                    .all(|b| {
+                                        *b >= 0x20 && *b != 0x7f
+                                            || *b == b'\t'
+                                    })
                         }
                         None => boundary,
                     };
@@ -65162,7 +65268,25 @@ mod tests {
         // the prefix before the payload refuses s- and
         // reports hybrid, whatever the layer formats and
         // whatever sits between the layers.
+        // The POSIX ustar magic form carries its version
+        // after the magic's NUL terminator; a tar layer
+        // in that form before a ZIP payload is a layer
+        // exactly like the GNU form the writer emits.
+        let ustar_tar = {
+            let mut v = tar_bytes.clone();
+            v[257..265].copy_from_slice(&[b'u', b's', b't', b'a', b'r', 0, b'0', b'0']);
+            for byte in &mut v[148..156] {
+                *byte = b' ';
+            }
+            let sum: u64 = v[..512].iter().map(|b| *b as u64).sum();
+            let field = format!("{sum:06o}\0 ");
+            v[148..156].copy_from_slice(field.as_bytes());
+            v
+        };
+        assert!(tar_header_plausible(&ustar_tar[..512]), "ustar header");
         let layered_cases: Vec<(String, Vec<u8>)> = vec![
+            ("ustar-zip".into(), [ustar_tar.as_slice(), zip_bytes.as_slice()].concat()),
+            ("tar-zip".into(), [tar_bytes.as_slice(), zip_bytes.as_slice()].concat()),
             ("zip-junk-zip".into(), [zip_bytes.as_slice(), b"junkjunk".as_slice(), zip_bytes.as_slice()].concat()),
             ("zip-rar".into(), [zip_bytes.as_slice(), rar_bytes.as_slice()].concat()),
             ("stub-zip-junk-zip".into(), [stub.as_slice(), zip_bytes.as_slice(), b"junk".as_slice(), zip_bytes.as_slice()].concat()),
@@ -67435,6 +67559,182 @@ mod tests {
         assert_eq!(sfx_shortcut_link_name("My App"), "My App");
         assert_eq!(sfx_shortcut_link_name(".lnk"), ".lnk");
         assert_eq!(sfx_shortcut_link_name("app.lnk.txt"), "app.lnk.txt");
+    }
+
+    #[test]
+    fn compressed_junk_convert_salvage_and_neighbour_guards() {
+        for key in [
+            "RUSTAR_HP", "RUSTAR_AF", "RUSTAR_FORCE", "RUSTAR_VOLUME",
+            "RUSTAR_LEVEL", "RUSTAR_QO", "RUSTAR_EN", "RUSTAR_UPDATE",
+            "RUSTAR_OVERWRITE", "RUSTAR_SFX",
+        ] {
+            env::remove_var(key);
+        }
+        set_password(None);
+        let dir = unique_temp_dir("rustrar-compressed-junk").unwrap();
+        let payload = b"hello hello hello world, compressible payload";
+        // One-folder MSZIP cabinet; the block payload may
+        // carry a tail past the deflate stream, counted
+        // in the block's declared data size. An optional
+        // next-cabinet name links a set neighbour.
+        let build_cab = |tail: &[u8], next: Option<&str>| -> Vec<u8> {
+            let mut compressor =
+                flate2::Compress::new(flate2::Compression::best(), false);
+            let mut deflate = Vec::with_capacity(payload.len() + 1024);
+            compressor
+                .compress_vec(payload, &mut deflate, flate2::FlushCompress::Finish)
+                .unwrap();
+            let mut block_payload = b"CK".to_vec();
+            block_payload.extend_from_slice(&deflate);
+            block_payload.extend_from_slice(tail);
+            let strings: Vec<u8> = match next {
+                Some(name) => {
+                    let mut v = name.as_bytes().to_vec();
+                    v.push(0);
+                    v.extend_from_slice(b"disk\0");
+                    v
+                }
+                None => Vec::new(),
+            };
+            let coff_files = 36 + strings.len() + 8;
+            let mut file_table = Vec::new();
+            file_table.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            file_table.extend_from_slice(&0u32.to_le_bytes());
+            file_table.extend_from_slice(&0u16.to_le_bytes());
+            file_table.extend_from_slice(&0x5821u16.to_le_bytes());
+            file_table.extend_from_slice(&0x4a21u16.to_le_bytes());
+            file_table.extend_from_slice(&0x20u16.to_le_bytes());
+            file_table.extend_from_slice(b"a.txt\0");
+            let data_off = coff_files + file_table.len();
+            let total = data_off + 8 + block_payload.len();
+            let mut out = Vec::new();
+            out.extend_from_slice(b"MSCF");
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(total as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(coff_files as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.push(3);
+            out.push(1);
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(
+                &(if next.is_some() { 2u16 } else { 0 }).to_le_bytes(),
+            );
+            out.extend_from_slice(&0x1234u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&strings);
+            out.extend_from_slice(&(data_off as u32).to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&file_table);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(block_payload.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            out.extend_from_slice(&block_payload);
+            out
+        };
+        // Junk inside the declared compressed size:
+        // in-place convert refuses byte-identical, a
+        // different-output convert keeps the input, and
+        // salvage recovers the entry but reports
+        // incomplete. The clean cabinet salvages clean.
+        let junked = build_cab(b"JUNKJUNK", None);
+        let junked_path = dir.join("junked.cab");
+        fs::write(&junked_path, &junked).unwrap();
+        let alias = dir.join("junked.zip");
+        fs::hard_link(&junked_path, &alias).unwrap();
+        assert!(convert(&alias, &alias).is_err(), "in-place convert");
+        assert_eq!(fs::read(&junked_path).unwrap(), junked);
+        let converted = dir.join("converted.zip");
+        convert(&junked_path, &converted).unwrap();
+        assert_eq!(fs::read(&junked_path).unwrap(), junked);
+        assert_eq!(list_entry_infos(&converted).unwrap().len(), 1);
+        let salvaged = dir.join("salvaged.zip");
+        assert!(repair_salvage(&junked_path, &salvaged).is_err(), "salvage");
+        assert_eq!(fs::read(&junked_path).unwrap(), junked);
+        assert_eq!(list_entry_infos(&salvaged).unwrap().len(), 1);
+        let clean = build_cab(b"", None);
+        let clean_path = dir.join("clean.cab");
+        fs::write(&clean_path, &clean).unwrap();
+        let clean_out = dir.join("clean-salvaged.zip");
+        repair_salvage(&clean_path, &clean_out).unwrap();
+        // A set neighbour is protected input: salvage and
+        // convert outputs naming the next cabinet refuse
+        // with both cabinets byte-identical.
+        let first = build_cab(b"", Some("next.zip"));
+        let first_path = dir.join("first.cab");
+        fs::write(&first_path, &first).unwrap();
+        let neighbour = build_cab(b"", None);
+        let neighbour_path = dir.join("next.zip");
+        fs::write(&neighbour_path, &neighbour).unwrap();
+        assert!(repair(&first_path, Some(&neighbour_path)).is_err());
+        assert_eq!(fs::read(&first_path).unwrap(), first);
+        assert_eq!(fs::read(&neighbour_path).unwrap(), neighbour);
+        env::set_var("RUSTAR_FORCE", "1");
+        let convert_result = convert(&first_path, &neighbour_path);
+        env::remove_var("RUSTAR_FORCE");
+        assert!(convert_result.is_err(), "convert onto neighbour");
+        assert_eq!(fs::read(&first_path).unwrap(), first);
+        assert_eq!(fs::read(&neighbour_path).unwrap(), neighbour);
+        // Container variants and a truncated ZIP layer
+        // with an AES method in the prefix are layers
+        // module removal must not drop.
+        let src = dir.join("payload.txt");
+        fs::write(&src, payload).unwrap();
+        let zip_path = dir.join("payload.zip");
+        create_archive(&zip_path, &[src.to_string_lossy().into_owned()])
+            .unwrap();
+        let zip_bytes = fs::read(&zip_path).unwrap();
+        let thin_ar = {
+            let mut v = b"!<thin>\n".to_vec();
+            v.extend(vec![b' '; 58]);
+            v.extend_from_slice(b"`\n");
+            v
+        };
+        let old_cpio = {
+            let mut v = b"070707".to_vec();
+            v.extend(vec![b'0'; 70]);
+            v
+        };
+        let aes_zip_head = {
+            let mut v = Vec::new();
+            v.extend_from_slice(b"PK\x03\x04");
+            v.extend_from_slice(&51u16.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&99u16.to_le_bytes());
+            v.extend(vec![0u8; 16]);
+            v.extend_from_slice(&5u16.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(b"a.txt");
+            v
+        };
+        for (label, prefix) in [
+            ("thin-ar", thin_ar),
+            ("old-cpio", old_cpio),
+            ("lzip", b"LZIP\x01\x0c".to_vec()),
+            (
+                "snappy",
+                vec![0xff, 0x06, 0x00, 0x00, b's', b'N', b'a', b'P', b'p', b'Y'],
+            ),
+            (
+                "lz4-legacy",
+                [vec![0x02, 0x21, 0x4c, 0x18], 16u32.to_le_bytes().to_vec()]
+                    .concat(),
+            ),
+            ("aes-zip", aes_zip_head),
+        ] {
+            let path = dir.join(format!("{label}.exe"));
+            let bytes = [prefix.clone(), zip_bytes.clone()].concat();
+            fs::write(&path, &bytes).unwrap();
+            assert!(
+                prefix_archive_layer(&path, prefix.len() as u64).is_some(),
+                "{label}"
+            );
+            assert!(convert_from_sfx(&path).is_err(), "s- {label}");
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{label}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
