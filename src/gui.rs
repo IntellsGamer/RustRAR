@@ -196,10 +196,10 @@ fn load_extra() -> HashMap<String, String> {
     }
     map
 }
-fn save_extra(map: &HashMap<String, String>) {
+fn save_extra(map: &HashMap<String, String>) -> std::io::Result<()> {
     let path = extra_path();
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
     let mut keys: Vec<&String> = map.keys().collect();
     keys.sort();
@@ -211,9 +211,12 @@ fn save_extra(map: &HashMap<String, String>) {
         ));
     }
     if text.len() > 16 * 1024 * 1024 {
-        return;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "settings text exceeds the size limit",
+        ));
     }
-    let _ = crate::atomic_write(&path, text.as_bytes());
+    crate::atomic_write(&path, text.as_bytes())
 }
 fn extra_set(pairs: &[(&str, &str)]) {
     // Merge over the current file with a change check,
@@ -238,10 +241,10 @@ fn load_lines(name: &str) -> Vec<String> {
         })
         .unwrap_or_default()
 }
-fn save_lines(name: &str, lines: &[String]) {
+fn save_lines(name: &str, lines: &[String]) -> std::io::Result<()> {
     let path = lines_path(name);
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
     // Atomic, like the extra file: a plain write follows
     // a planted symlink at the favorites/history path
@@ -252,9 +255,12 @@ fn save_lines(name: &str, lines: &[String]) {
         .collect::<Vec<_>>()
         .join("\n");
     if text.len() > 16 * 1024 * 1024 {
-        return;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "list text exceeds the size limit",
+        ));
     }
-    let _ = crate::atomic_write(&path, text.as_bytes());
+    crate::atomic_write(&path, text.as_bytes())
 }
 fn log_line(text: &str) {
     if load_extra().get("write_log").map(|v| v.as_str()) == Some("0") {
@@ -1891,7 +1897,7 @@ impl App {
                 self.recent.retain(|r| r != &key);
                 self.recent.insert(0, key);
                 self.recent.truncate(12);
-                save_lines("recent.txt", &self.recent);
+                let _ = save_lines("recent.txt", &self.recent);
                 log_line(&format!("Opened {}", path.display()));
                 self.archive = Some(path);
                 self.current_dir.clear();
@@ -2556,7 +2562,7 @@ impl App {
         let key = p.display().to_string();
         if !self.favorites.contains(&key) {
             self.favorites.push(key.clone());
-            save_lines("favorites.txt", &self.favorites);
+            let _ = save_lines("favorites.txt", &self.favorites);
         }
         self.status = format!("Added to favorites: {key}");
     }
@@ -2801,13 +2807,28 @@ impl App {
                 self.dictionary = index;
             }
         }
+        // A bundle half that fails to save is a partial
+        // import and says so: the core settings are already
+        // applied, so claiming full success would hide the
+        // stale extra/favorites still on disk. UI fields
+        // only move after their save succeeds.
+        let mut failure: Option<String> = None;
         if let Some(bundle) = bundle {
             // An empty section clears; an absent one leaves
             // the current values alone.
-            if let Some(extra) = bundle.get("extra") {
-                let map: HashMap<String, String> =
-                    crate::batch2::bundle_extra(extra).into_iter().collect();
-                save_extra(&map);
+            let extra_map: Option<HashMap<String, String>> =
+                bundle.get("extra").map(|extra| {
+                    crate::batch2::bundle_extra(extra).into_iter().collect()
+                });
+            let mut extra_saved = false;
+            if let Some(map) = &extra_map {
+                match save_extra(map) {
+                    Ok(()) => extra_saved = true,
+                    Err(e) => failure = Some(e.to_string()),
+                }
+            }
+            if extra_saved {
+                let map = extra_map.as_ref().unwrap();
                 // Reload the fields flush_settings writes
                 // from the imported extra, or the next flush
                 // overwrites the import with stale UI state.
@@ -2850,13 +2871,23 @@ impl App {
                 self.add_use_mask = flag("name_by_mask");
                 self.extract_display_explorer = flag("display_explorer");
             }
-            if let Some(favs) = bundle.get("favorites") {
-                self.favorites = crate::batch2::bundle_favorites(favs);
-                save_lines("favorites.txt", &self.favorites);
+            if failure.is_none() {
+                if let Some(favs) = bundle.get("favorites") {
+                    let lines = crate::batch2::bundle_favorites(favs);
+                    match save_lines("favorites.txt", &lines) {
+                        Ok(()) => self.favorites = lines,
+                        Err(e) => failure = Some(e.to_string()),
+                    }
+                }
             }
         }
         self.settings_dirty_since = None;
-        self.status = format!("Settings imported from {}", path.display());
+        self.status = match failure {
+            Some(e) => format!(
+                "Core settings imported, bundle failed: {e}"
+            ),
+            None => format!("Settings imported from {}", path.display()),
+        };
     }
     fn export_settings(&mut self) {
         self.save_settings();
@@ -3923,7 +3954,7 @@ impl eframe::App for App {
                         if ui.button("Clear history...").clicked() {
                             ui.close_menu();
                             self.recent.clear();
-                            save_lines("recent.txt", &self.recent);
+                            let _ = save_lines("recent.txt", &self.recent);
                             self.status = "History cleared".into();
                         }
                         ui.separator();
@@ -4874,7 +4905,7 @@ impl App {
                         ui.horizontal(|ui| {
                             if ui.button("Clear history").clicked() {
                                 self.recent.clear();
-                                save_lines("recent.txt", &self.recent);
+                                let _ = save_lines("recent.txt", &self.recent);
                                 self.status = "History cleared".into();
                             }
                             if ui.button("View log").clicked() {
@@ -5216,7 +5247,7 @@ impl App {
                 }
                 if let Some(i) = remove {
                     self.favorites.remove(i);
-                    save_lines("favorites.txt", &self.favorites);
+                    let _ = save_lines("favorites.txt", &self.favorites);
                 }
                 if let Some(path) = open_path {
                     self.show_favorites = false;

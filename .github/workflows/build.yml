@@ -43,6 +43,20 @@ jobs:
         # run in the windows job below, where the
         # implementation is cfg(windows).
         run: cargo test --release --locked -p rustrar-shell -- --test-threads=1
+      - name: Vendored sevenz tests
+        # The vendored sevenz-rust carries local fixes
+        # (writer header shape, key-derivation budgets);
+        # it is a patched dependency, not a workspace
+        # member, so the workspace test run above never
+        # executes its unit tests. Its aes256/compress
+        # features arrive by unification with the main
+        # crate's dependency (a --features flag is refused
+        # for a non-workspace package), so the list check
+        # proves the budget test is really in the binary
+        # instead of passing over an empty feature set.
+        run: |
+          cargo test --release --locked -p sevenz-rust -- --list | grep -q aes_key_work_budget
+          cargo test --release --locked -p sevenz-rust -- --test-threads=1
       - name: Second-reader cross-check
         run: bash tests/crosscheck.sh ./target/release/rustrar
   windows:

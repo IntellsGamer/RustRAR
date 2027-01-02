@@ -658,22 +658,33 @@ fn vint(d: &[u8], pos: &mut usize) -> Option<u64> {
 
 /// Extra records as (type, body-after-type) pairs.
 fn extra_records(extra: &[u8]) -> Vec<(u64, &[u8])> {
+    extra_records_checked(extra).unwrap_or_default()
+}
+
+/// Extra records, or None when the area does not parse
+/// exactly: a record size or type that runs past the area
+/// can hide a locator behind the damage, so callers
+/// judging service state must not read the surviving
+/// prefix as the whole record set.
+fn extra_records_checked(extra: &[u8]) -> Option<Vec<(u64, &[u8])>> {
     let mut out = Vec::new();
     let mut ep = 0usize;
     while ep < extra.len() {
-        let Some(rec_size) = vint(extra, &mut ep) else { break };
+        let rec_size = vint(extra, &mut ep)?;
         let rec_start = ep;
-        let rec_end = rec_start.saturating_add(rec_size as usize);
+        let rec_end = rec_start.checked_add(rec_size as usize)?;
         if rec_end > extra.len() || rec_end <= rec_start {
-            break;
+            return None;
         }
         let mut rp = rec_start;
-        if let Some(rec_type) = vint(extra, &mut rp) {
-            out.push((rec_type, &extra[rp..rec_end]));
+        let rec_type = vint(extra, &mut rp)?;
+        if rp > rec_end {
+            return None;
         }
+        out.push((rec_type, &extra[rp..rec_end]));
         ep = rec_end;
     }
-    out
+    Some(out)
 }
 
 /// Recovery percent from an RR header's extra area: the first
@@ -731,6 +742,21 @@ pub fn scan(path: &Path) -> io::Result<Scan> {
     // must not shadow the real record's percent.
     let mut rr_blocks: Vec<(u64, Option<u32>)> = Vec::new();
     let mut qo_starts: Vec<u64> = Vec::new();
+    // A locator that does not parse exactly (missing or
+    // zero promised offset, unknown flag bits, trailing
+    // bytes, or a malformed main extra area that could
+    // hide one) is damaged service state: a hybrid the
+    // caller must rebuild or refuse around, never cleanly
+    // absent quick-open/recovery.
+    let mut locator_damaged = false;
+    // Retained header budget: every block's body and extra
+    // area are kept for the rebuild, so an archive of
+    // millions of tiny headers would otherwise amplify a
+    // small file into unbounded memory on a mere info
+    // probe. Past the budget the scan refuses (fail
+    // closed) instead of materializing more.
+    let mut retained_bytes: u64 = 0;
+    let mut retained_blocks: u64 = 0;
     let mut blocks = Vec::new();
     let mut main: Option<Block> = None;
     let mut end: Option<Block> = None;
@@ -783,13 +809,26 @@ pub fn scan(path: &Path) -> io::Result<Scan> {
         if extra_size > header.len().saturating_sub(hp) {
             return Err(bad("corrupt RAR5 extra area"));
         }
-        let body_end = header.len() - extra_size;
-        let body = header[hp..body_end].to_vec();
-        let extra = header[body_end..].to_vec();
         let data_end = header_end + data_size;
         if data_end > file_len {
             return Err(bad("truncated RAR5 archive (data past EOF)"));
         }
+        // Charge before copying body/extra out of the
+        // header, and charge per-block overhead (the Block
+        // record, its allocations, the retained name) as
+        // well as the bytes: counting bytes alone let
+        // millions of tiny headers retain far more than
+        // the budget through overhead alone.
+        retained_blocks += 1;
+        retained_bytes += (header.len() - hp) as u64 + 256;
+        if retained_blocks > 2_000_000 || retained_bytes > 128 * 1024 * 1024 {
+            return Err(bad(
+                "RAR5 archive has too many or too large headers for a service scan",
+            ));
+        }
+        let body_end = header.len() - extra_size;
+        let body = header[hp..body_end].to_vec();
+        let extra = header[body_end..].to_vec();
         let name = if htype == 2 || htype == 3 { block_name(&body) } else { None };
         let block = Block {
             start: pos,
@@ -826,23 +865,51 @@ pub fn scan(path: &Path) -> io::Result<Scan> {
                         )
                     })?);
                 }
-                for (rec_type, rec_body) in extra_records(&block.extra) {
-                    if rec_type == 1 {
-                        info.locator_count += 1;
-                        // The first locator record is
-                        // authoritative; duplicates make the
-                        // state a hybrid (counted above) and
-                        // must not silently override it.
-                        if info.locator_count > 1 {
-                            continue;
-                        }
-                        let mut rp = 0usize;
-                        if let Some(flags) = vint(rec_body, &mut rp) {
-                            if flags & 0x0001 != 0 {
-                                info.qo_offset = vint(rec_body, &mut rp).unwrap_or(0);
+                match extra_records_checked(&block.extra) {
+                    None => locator_damaged = true,
+                    Some(records) => {
+                        for (rec_type, rec_body) in records {
+                            if rec_type != 1 {
+                                continue;
                             }
-                            if flags & 0x0002 != 0 {
-                                info.rr_offset = vint(rec_body, &mut rp).unwrap_or(0);
+                            info.locator_count += 1;
+                            // The first locator record is
+                            // authoritative; duplicates make
+                            // the state a hybrid (counted
+                            // above) and must not silently
+                            // override it.
+                            if info.locator_count > 1 {
+                                continue;
+                            }
+                            let mut rp = 0usize;
+                            let parsed = (|| -> Option<(u64, u64)> {
+                                let flags = vint(rec_body, &mut rp)?;
+                                if flags & !0x0003 != 0 {
+                                    return None;
+                                }
+                                let qo = if flags & 0x0001 != 0 {
+                                    vint(rec_body, &mut rp)
+                                        .filter(|offset| *offset > 0)?
+                                } else {
+                                    0
+                                };
+                                let rr = if flags & 0x0002 != 0 {
+                                    vint(rec_body, &mut rp)
+                                        .filter(|offset| *offset > 0)?
+                                } else {
+                                    0
+                                };
+                                if rp != rec_body.len() {
+                                    return None;
+                                }
+                                Some((qo, rr))
+                            })();
+                            match parsed {
+                                Some((qo, rr)) => {
+                                    info.qo_offset = qo;
+                                    info.rr_offset = rr;
+                                }
+                                None => locator_damaged = true,
                             }
                         }
                     }
@@ -911,23 +978,35 @@ pub fn scan(path: &Path) -> io::Result<Scan> {
     // absent is no QO block and no quick-open locator offset
     // (a locator carrying only the recovery offset is fine).
     // Anything else is a hybrid.
-    info.qo_present = info.qo_count == 1
+    let qo_target = main.start.checked_add(info.qo_offset);
+    info.qo_present = !locator_damaged
+        && info.qo_count == 1
         && info.locator_count == 1
         && info.qo_offset > 0
-        && qo_starts.first() == Some(&(main.start + info.qo_offset));
-    let qo_absent = info.qo_count == 0 && info.qo_offset == 0 && info.locator_count <= 1;
+        && qo_starts.first().copied() == qo_target;
+    let qo_absent = !locator_damaged
+        && info.qo_count == 0
+        && info.qo_offset == 0
+        && info.locator_count <= 1;
     info.qo_hybrid = !info.qo_present && !qo_absent;
     info.rr_count = rr_blocks.len();
-    info.rr_hybrid = info.rr_count > 1
+    // A recovery block no locator designates is a hybrid
+    // too, exactly like an undesignated quick-open block:
+    // readers that trust the locator and readers that take
+    // the block disagree about whether recovery exists.
+    let rr_target = main.start.checked_add(info.rr_offset);
+    info.rr_hybrid = locator_damaged
+        || info.rr_count > 1
+        || (info.rr_count == 1 && info.rr_offset == 0)
         || (info.rr_offset > 0
             && !rr_blocks
                 .iter()
-                .any(|(start, _)| *start == main.start + info.rr_offset));
+                .any(|(start, _)| Some(*start) == rr_target));
     if !rr_blocks.is_empty() {
         let chosen = if info.rr_offset > 0 {
             rr_blocks
                 .iter()
-                .find(|(start, _)| *start == main.start + info.rr_offset)
+                .find(|(start, _)| Some(*start) == rr_target)
                 .or_else(|| rr_blocks.last())
         } else {
             rr_blocks.last()
@@ -1162,12 +1241,24 @@ pub fn service_info(path: &Path) -> ServiceInfo {
                                     let mut crc_input =
                                         prefix[4..p].to_vec();
                                     crc_input.extend_from_slice(&header);
-                                    let mut hp = 0usize;
+                                    // The whole fixed record
+                                    // must be the shape the
+                                    // decoder accepts: a forged
+                                    // type byte with a valid CRC
+                                    // but a damaged body is not
+                                    // header encryption, and must
+                                    // not steer callers into key
+                                    // derivation or volume
+                                    // verdicts it cannot support.
+                                    let well_formed =
+                                        crate::rar5_encryption_header_well_formed(
+                                            &header,
+                                        );
                                     if crc32(&crc_input)
                                         == u32::from_le_bytes(
                                             prefix[..4].try_into().unwrap(),
                                         )
-                                        && vint(&header, &mut hp) == Some(4)
+                                        && well_formed
                                     {
                                         info.header_encrypted = true;
                                     }
@@ -4576,6 +4667,54 @@ mod tests {
         let info = service_info(&path);
         assert_eq!(info.locator_count, 1, "{info:?}");
         assert!(info.qo_present && !info.qo_hybrid, "{info:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_locator_and_undesignated_rr_are_hybrid() {
+        let dir = crate::unique_temp_dir("rustrar-locator-damaged-test").unwrap();
+        let payload: Vec<u8> =
+            (0..2_000u32).map(|i| ((i * 11 + i / 5) % 251) as u8).collect();
+        let path = synthetic_archive(&dir, "a.rar", &payload);
+        rebuild(
+            &path,
+            &ServicePlan {
+                qo: Some(false),
+                rr: Some(Some(10)),
+                comment: None,
+                lock: None,
+            },
+        )
+        .unwrap();
+        let intact = fs::read(&path).unwrap();
+        let s = scan(&path).unwrap();
+        assert!(!s.info.rr_hybrid, "{:?}", s.info);
+        let old_main_len = (s.main.data_end - s.main.start) as usize;
+        // The RR block remains but no locator designates
+        // it: a hybrid, not canonical recovery state.
+        let main = main_header(s.info.main_flags, None, &[], None, None);
+        let mut bytes = intact[..8].to_vec();
+        bytes.extend_from_slice(&main);
+        bytes.extend_from_slice(&intact[8 + old_main_len..]);
+        fs::write(&path, &bytes).unwrap();
+        let info = service_info(&path);
+        assert_eq!(info.rr_count, 1, "{info:?}");
+        assert!(info.rr_hybrid, "{info:?}");
+        // A locator promising a quick-open offset it does
+        // not carry is damaged service state, never cleanly
+        // absent quick-open.
+        let mut damaged = Vec::new();
+        let record = [1u8, 0x0001];
+        crate::write_vint(&mut damaged, record.len() as u64);
+        damaged.extend_from_slice(&record);
+        let main = main_header(s.info.main_flags, None, &damaged, None, None);
+        let mut bytes = intact[..8].to_vec();
+        bytes.extend_from_slice(&main);
+        bytes.extend_from_slice(&intact[8 + old_main_len..]);
+        fs::write(&path, &bytes).unwrap();
+        let info = service_info(&path);
+        assert!(info.qo_hybrid && !info.qo_present, "{info:?}");
+        assert!(info.rr_hybrid, "{info:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

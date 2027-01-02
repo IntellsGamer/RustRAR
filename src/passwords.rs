@@ -130,20 +130,57 @@ pub fn vault_exists() -> bool {
 /// that overlap each store the state they loaded plus
 /// their own change, and the later store silently drops
 /// the earlier one (or restores a master password a
-/// concurrent change had replaced). The in-process mutex
+/// concurrent change had replaced); two first-time
+/// creations race the same way. The in-process mutex
 /// covers threads; the lock file beside the vault covers
-/// other processes. The lock is held across the key
-/// derivations an update performs, so waiting is bounded
-/// and a vault that stays busy refuses instead of
-/// freezing the caller.
+/// other processes and also covers creation, when the
+/// vault itself does not exist yet to lock. A planted
+/// symlink at the lock path refuses instead of locking
+/// whatever it points at. The lock is held across the
+/// key derivations an update performs, so waiting is
+/// bounded and a vault that stays busy refuses instead
+/// of freezing the caller.
 static VAULT_UPDATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-struct VaultUpdateGuard {
+struct VaultLock {
     _process: std::sync::MutexGuard<'static, ()>,
     _file: fs::File,
 }
 
-fn vault_update_lock() -> io::Result<VaultUpdateGuard> {
+/// O_NOFOLLOW for the lock open, per platform (the value
+/// is not portable across Unix variants).
+#[cfg(unix)]
+fn libc_o_nofollow() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        0o400_000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+fn vault_lock() -> io::Result<VaultLock> {
     let process = VAULT_UPDATE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -153,23 +190,52 @@ fn vault_update_lock() -> io::Result<VaultUpdateGuard> {
             fs::create_dir_all(parent)?;
         }
     }
-    let lock_path = path.with_extension("vault.lock");
+    let mut lock_name = path.as_os_str().to_os_string();
+    lock_name.push(".lock");
+    let lock_path = PathBuf::from(lock_name);
     // A planted link at the lock name would lock some
     // other file while updates race on the vault itself.
-    if crate::is_reparse_point(&lock_path) {
-        return Err(bad("password vault lock is a link; refusing to update"));
+    if crate::is_reparse_point(&lock_path)
+        || fs::symlink_metadata(&lock_path)
+            .is_ok_and(|m| m.file_type().is_symlink() || !m.is_file())
+    {
+        return Err(bad("password vault lock path is not a regular file"));
     }
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    // The check above and the open are not atomic: refuse
+    // to follow a link swapped in between, rather than
+    // locking whatever it points at.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc_o_nofollow());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open the link
+        // itself so the check below can refuse it.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(&lock_path)?;
+    let opened = file.metadata()?;
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        opened.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    if reparse || !opened.is_file() {
+        return Err(bad("password vault lock path is not a regular file"));
+    }
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         match file.try_lock() {
             Ok(()) => {
-                return Ok(VaultUpdateGuard {
+                return Ok(VaultLock {
                     _process: process,
                     _file: file,
                 });
@@ -485,7 +551,7 @@ pub fn vault_add(master: &str, name: &str, password: &str) -> io::Result<()> {
     if password.is_empty() || password.len() > MAX_SAVED_PASSWORD_BYTES {
         return Err(bad("saved password must be 1 byte to 1 MiB"));
     }
-    let _lock = vault_update_lock()?;
+    let _lock = vault_lock()?;
     let mut entries = if vault_exists() { load(master)? } else { Vec::new() };
     entries.retain(|(n, _)| n != name);
     entries.push((name.to_string(), password.to_string()));
@@ -495,7 +561,7 @@ pub fn vault_add(master: &str, name: &str, password: &str) -> io::Result<()> {
 
 pub fn vault_delete(master: &str, name: &str) -> io::Result<()> {
     valid_name(name)?;
-    let _lock = vault_update_lock()?;
+    let _lock = vault_lock()?;
     let mut entries = load(master)?;
     let before = entries.len();
     entries.retain(|(n, _)| n != name);
@@ -509,7 +575,7 @@ pub fn vault_change_master(old: &str, new: &str) -> io::Result<()> {
     if new.is_empty() {
         return Err(bad("master password must not be empty"));
     }
-    let _lock = vault_update_lock()?;
+    let _lock = vault_lock()?;
     let entries = load(old)?;
     store(new, &entries)
 }
@@ -567,7 +633,13 @@ pub fn master_from_env_or_stdin() -> io::Result<String> {
 /// `passwords list|add <name>|delete <name>|change-master`
 /// Saved password for `add` comes from RUSTAR_SAVED_PASSWORD or stdin.
 pub fn passwords_cmd(args: &[String]) -> io::Result<()> {
-    let sub = args.get(1).map(|s| s.as_str()).unwrap_or("");
+    // Subactions fold case like commands; names and
+    // secrets never do.
+    let sub_owned = args
+        .get(1)
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let sub = sub_owned.as_str();
     match sub {
         "list" => {
             if args.len() > 2 {
@@ -692,6 +764,39 @@ mod tests {
         assert!(!vault.exists());
         vault_add("master", "work", "saved").unwrap();
         assert_eq!(vault_get("master", "work").unwrap(), "saved");
+        // Concurrent additions of different names all
+        // survive: the mutation lock serializes the
+        // load-modify-store sequence instead of letting
+        // each writer store over the others' entries.
+        let writers: Vec<_> = ["alpha", "beta", "gamma"]
+            .into_iter()
+            .map(|name| {
+                std::thread::spawn(move || {
+                    vault_add("master", name, "pw").unwrap();
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert_eq!(
+            vault_list("master").unwrap(),
+            ["alpha", "beta", "gamma", "work"]
+        );
+        // A symlink planted at the lock path refuses the
+        // mutation instead of locking its target, and the
+        // vault is unchanged once the link is removed.
+        #[cfg(unix)]
+        {
+            let lock = dir.join("passwords.vault.lock");
+            let _ = fs::remove_file(&lock);
+            std::os::unix::fs::symlink(dir.join("elsewhere"), &lock).unwrap();
+            assert!(vault_add("master", "delta", "pw").is_err());
+            fs::remove_file(&lock).unwrap();
+            vault_add("master", "delta", "pw").unwrap();
+            assert_eq!(vault_get("master", "delta").unwrap(), "pw");
+            vault_delete("master", "delta").unwrap();
+        }
         // A swapped-in oversize file refuses by size, and
         // the refusal leaves it byte-identical.
         let huge = vec![0u8; MAX_VAULT_BYTES + 1];

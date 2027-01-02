@@ -6936,14 +6936,17 @@ fn first_volume_path(archive: &Path) -> PathBuf {
 }
 
 /// Fold key for volume file names, following the same
-/// name equivalence as rename collisions: lowercasing
+/// name equivalence as the other set scans: lowercasing
 /// alone misses equivalences a case-insensitive
 /// filesystem makes (long s to S, final sigma to Σ,
-/// micro sign to Μ, Kelvin sign to K), and a part under
-/// such a spelling was invisible to every set scan, so
-/// a replacement left it stale and unaccounted.
+/// micro sign to Μ, Kelvin sign to K, sharp s to ss,
+/// precomposed beside decomposed), and a part under
+/// such a spelling was invisible to a set scan, so a
+/// replacement left it stale and unaccounted. The full
+/// fold, uppercased so the ".PART"/".RAR" pattern
+/// literals beside its call sites keep matching.
 fn volume_fold_key(name: &str) -> String {
-    rename_fold_key(name, true)
+    fold_key(name.trim_end_matches('/')).to_uppercase()
 }
 
 /// Numbers of existing native RAR parts (`stem.partN.rar`) beside
@@ -8314,11 +8317,19 @@ fn load_settings_text(text: &str) -> Settings {
             }
             "overwrite" => s.overwrite = truthy,
             "has_password" | "haspassword" => s.has_password = truthy,
-            "method" => s.method = value,
+            // Enumerated values store canonically: a
+            // hand-edited Method=Store must mean the same
+            // as method=store to every consumer, not fall
+            // through as an unknown method.
+            "method" => s.method = value.to_ascii_lowercase(),
             "solid" => s.solid = truthy,
-            "overwrite_mode" | "overwritemode" => s.overwrite_mode = value,
+            "overwrite_mode" | "overwritemode" => {
+                s.overwrite_mode = value.to_ascii_lowercase()
+            }
             "default_profile" | "defaultprofile" => s.default_profile = value,
-            "default_format" | "defaultformat" => s.default_format = value,
+            "default_format" | "defaultformat" => {
+                s.default_format = value.to_ascii_lowercase()
+            }
             // The ini form carries DictionaryBytes; its
             // Dictionary is a dialog index, not bytes, and
             // must not replace the byte count.
@@ -8413,6 +8424,62 @@ pub(crate) fn read_settings_import(
         ));
     }
     let bundle = batch2::bundle_sections(&text).map_err(|e| bad(&e))?;
+    // Entries the line-based stores cannot carry refuse
+    // whole here, before any front end applies the core
+    // half: importing with the unrepresentable entries
+    // silently dropped would report success over a
+    // partial settings set.
+    if let Some(bundle) = &bundle {
+        if let Some(extra) = bundle.get("extra") {
+            // Alias spellings of one key collapse by
+            // design; only an entry that cannot be stored
+            // at all refuses.
+            let unrepresentable = extra.iter().any(|(k, v)| {
+                k.is_empty()
+                    || !k.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    || v.contains(['\n', '\r'])
+            });
+            if unrepresentable {
+                return Err(bad(
+                    "settings bundle [extra] carries a key or value that cannot be stored (identifier keys and single-line values only)",
+                ));
+            }
+        }
+        if let Some(favorites) = bundle.get("favorites") {
+            // A slot index past usize, or two spellings of
+            // one slot carrying different paths, would be
+            // dropped or shadowed by the favorites reader:
+            // both refuse here instead of importing short.
+            let mut slots: std::collections::BTreeMap<usize, &String> =
+                std::collections::BTreeMap::new();
+            let mut unrepresentable = false;
+            for (k, v) in favorites {
+                let index = k.strip_prefix("fav").and_then(|n| {
+                    if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
+                        n.parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                });
+                match index {
+                    Some(index) if !v.is_empty() && !v.contains(['\n', '\r']) => {
+                        if let Some(existing) = slots.insert(index, v) {
+                            if existing != v {
+                                unrepresentable = true;
+                            }
+                        }
+                    }
+                    _ => unrepresentable = true,
+                }
+            }
+            if unrepresentable {
+                return Err(bad(
+                    "settings bundle [favorites] carries an entry that cannot be stored (fav<index> keys with single-line paths only)",
+                ));
+            }
+        }
+    }
     Ok((load_settings_text(&text), bundle))
 }
 
@@ -9152,19 +9219,24 @@ pub fn profile_delete(name: &str) -> io::Result<()> {
 }
 
 fn profile_cmd(args: &[String]) -> io::Result<()> {
-    // Extra arguments refuse instead of being silently
-    // ignored beside an action that then runs.
-    let exact = |count: usize| -> io::Result<()> {
-        if args.len() > count {
-            Err(bad("too many arguments for profile action"))
+    // Subactions fold case like commands; extra arguments
+    // refuse instead of being silently ignored (a stray
+    // word after `profile delete <name>` must not delete).
+    let action = args.get(1).map(|s| s.to_ascii_lowercase());
+    let exact = |n: usize| -> io::Result<()> {
+        if args.len() > n + 1 {
+            Err(bad(&format!(
+                "too many arguments for profile {}",
+                action.as_deref().unwrap_or("")
+            )))
         } else {
             Ok(())
         }
     };
-    match args.get(1).map(|s| s.as_str()) {
+    match action.as_deref() {
         Some("save") => profile_save_args(req(args, 2)?, &args[3.min(args.len())..]),
         Some("list") | None => {
-            exact(if args.len() > 1 { 2 } else { 1 })?;
+            exact(1)?;
             let names = list_profiles();
             if names.is_empty() {
                 println!("no profiles (create one: profile save <name>)");
@@ -9201,15 +9273,15 @@ fn profile_cmd(args: &[String]) -> io::Result<()> {
             }
             Ok(())
         }
-        Some("use") => exact(3).and_then(|()| profile_use(req(args, 2)?).map(|_| ())),
-        Some("delete") => exact(3).and_then(|()| profile_delete(req(args, 2)?)),
-        Some("rename") => exact(4)
-            .and_then(|()| profile_rename(req(args, 2)?, req(args, 3)?)),
-        Some("default") => exact(3).and_then(|()| {
+        Some("use") => { exact(2)?; profile_use(req(args, 2)?).map(|_| ()) }
+        Some("delete") => { exact(2)?; profile_delete(req(args, 2)?) }
+        Some("rename") => { exact(3)?; profile_rename(req(args, 2)?, req(args, 3)?) }
+        Some("default") => {
+            exact(2)?;
             profile_set_default(args.get(2).map(|s| s.as_str()).unwrap_or(""))
-        }),
-        Some("up") => exact(3).and_then(|()| profile_move(req(args, 2)?, -1)),
-        Some("down") => exact(3).and_then(|()| profile_move(req(args, 2)?, 1)),
+        }
+        Some("up") => { exact(2)?; profile_move(req(args, 2)?, -1) }
+        Some("down") => { exact(2)?; profile_move(req(args, 2)?, 1) }
         Some(other) => Err(bad(&format!(
             "unknown profile action {} (save|list|use|delete|rename|default|up|down)",
             mask_secret_text(other)
@@ -9236,7 +9308,11 @@ pub fn threads() -> usize {
 }
 
 fn config_cmd(args: &[String]) -> io::Result<()> {
-    match args.get(1).map(|s| s.as_str()) {
+    // Action and key fold case like commands; an extra
+    // argument refuses instead of being silently dropped
+    // (only scan_cmd takes the rest of the line).
+    let action = args.get(1).map(|s| s.to_ascii_lowercase());
+    match action.as_deref() {
         None => {
             let s = load_settings();
             println!("config: {}", config_path().display());
@@ -9284,9 +9360,11 @@ fn config_cmd(args: &[String]) -> io::Result<()> {
             Ok(())
         }
         Some("set") => {
-            let key = req(args, 2)?;
+            let key_owned = req(args, 2)?.to_ascii_lowercase();
+            let key = key_owned.as_str();
             // scan_cmd takes the rest of the line verbatim
             let joined;
+            let value_owned;
             let value = if key == "scan_cmd" {
                 if args.len() < 4 {
                     return Err(bad("scan_cmd needs a command"));
@@ -9296,11 +9374,16 @@ fn config_cmd(args: &[String]) -> io::Result<()> {
             } else {
                 if args.len() > 4 {
                     return Err(bad(
-                        "config set takes one value; refusing with extra arguments present",
+                        "config set takes one key and one value (only scan_cmd takes the rest of the line)",
                     ));
                 }
-                req(args, 3)?
+                // Enumerated and boolean values fold case
+                // and store canonically, so a value every
+                // consumer reads back is the one written.
+                value_owned = req(args, 3)?.to_ascii_lowercase();
+                &value_owned
             };
+            let value = value.as_str();
             let mut s = load_settings();
             match key {
                 "level" => {
@@ -10466,8 +10549,30 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             .and_then(|mut f| { use std::io::Write as _; writeln!(f, "rustrar {} {}", VERSION, mask_log_args(&owned).join(" ")) });
     }
     // Commands case-insensitive (original).
-    if !owned.is_empty() && owned[0].len() <= 3 && !owned[0].starts_with('-') {
-        owned[0] = owned[0].to_ascii_lowercase();
+    // Commands are case-insensitive, long aliases too
+    // (LIST, Extract-Here, PASSWORDS): only the command
+    // word folds, never an attached pattern after '='
+    // (i=<string> searches case-sensitively), and a word
+    // carrying a path separator or dot is a file name,
+    // not a command.
+    if !owned.is_empty()
+        && !owned[0].starts_with('-')
+        && !(owned.len() == 1 && Path::new(&owned[0]).exists())
+    {
+        let (word, rest) = match owned[0].split_once('=') {
+            Some((word, rest)) => (word.to_string(), Some(rest.to_string())),
+            None => (owned[0].clone(), None),
+        };
+        if !word.is_empty()
+            && word
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            owned[0] = match rest {
+                Some(rest) => format!("{}={rest}", word.to_ascii_lowercase()),
+                None => word.to_ascii_lowercase(),
+            };
+        }
     }
     let args: &[String] = &owned;
     if args.is_empty() {
@@ -10694,8 +10799,14 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         return Err(bad("-df/-dr/-dw/-cl/-cu/-tk/-ms/-as/-ds/-en/-vp/-vn/-ac/-ao/-dh only apply when archiving (a/m/u/f)"));
     }
     match args[0].as_str() {
-        "l" | "list" => { for a in &args[1..] { list_mode(Path::new(a), ListMode::Normal)?; } Ok(()) }
-        "v" => { for a in &args[1..] { list_mode(Path::new(a), ListMode::Verbose)?; } Ok(()) }
+        "l" | "list" => {
+            if args.len() < 2 { return Err(bad("l needs an archive")); }
+            for a in &args[1..] { list_mode(Path::new(a), ListMode::Normal)?; } Ok(())
+        }
+        "v" => {
+            if args.len() < 2 { return Err(bad("v needs an archive")); }
+            for a in &args[1..] { list_mode(Path::new(a), ListMode::Verbose)?; } Ok(())
+        }
         "lb" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::Bare) }
         "vb" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::BareAll) }
         "lt" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::Technical) }
@@ -10745,7 +10856,10 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "ch" => ch_cmd(args),
         "cw" => { exact(2)?; cw_cmd(Path::new(req(args, 1)?), args.get(2).map(Path::new)) }
         "rc" => { exact(1)?; rc_cmd(Path::new(req(args, 1)?)) }
-        "t" | "test" => { for a in &args[1..] { test(Path::new(a))?; } Ok(()) }
+        "t" | "test" => {
+            if args.len() < 2 { return Err(bad("t needs an archive")); }
+            for a in &args[1..] { test(Path::new(a))?; } Ok(())
+        }
         "-h" | "--help" | "help" | "h" => { exact(0)?; usage(); Ok(()) }
         "-V" | "--version" | "version" => { exact(0)?; println!("RustRAR {VERSION}"); Ok(()) }
         "extract-here" => {
@@ -10755,6 +10869,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         }
         "extract-to" => {
             // Batch: every archive, one process.
+            if args.len() < 2 { return Err(bad("extract-to needs an archive")); }
             let mut first_err = None;
             for a in &args[1..] {
                 let p = Path::new(a);
@@ -10767,6 +10882,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "extract-each" => {
             // Extract each archive to separate folder (same as
             // extract-to batch, named for the context item).
+            if args.len() < 2 { return Err(bad("extract-each needs an archive")); }
             let mut first_err = None;
             for a in &args[1..] {
                 let p = Path::new(a);
@@ -10777,6 +10893,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             first_err.map_or(Ok(()), Err)
         }
         "extract-here-batch" => {
+            if args.len() < 2 { return Err(bad("extract-here-batch needs an archive")); }
             let mut first_err = None;
             for a in &args[1..] {
                 let p = Path::new(a);
@@ -12019,8 +12136,9 @@ fn rar_header_valid_at(path: &Path, off: u64) -> bool {
         let mut hp = p - 4;
         match read_vint(&rest, &mut hp) {
             Some(1) => true,
-            // The encryption header is a fixed small record.
-            Some(4) => hsize <= 1024,
+            // The encryption header is a fixed record;
+            // only its exact shape proves a payload.
+            Some(4) => rar5_encryption_header_well_formed(&rest[p - 4..]),
             _ => false,
         }
     } else if n >= 7 && &sig[..7] == b"Rar!\x1a\x07\x00" {
@@ -12539,27 +12657,35 @@ fn present_volume_numbers(path: &Path, prefix: &str, suffix: &str) -> Vec<u32> {
         } else {
             None
         };
+        // Fold keys, not lowercasing, hoisted out of the
+        // entry loop: a part spelled with a precomposed
+        // character, a Kelvin sign, or a sharp s beside a
+        // stem spelled the other way is the same set, and
+        // refolding the pattern for every directory entry
+        // made the scan quadratic in directory size.
+        let prefix_l = fold_key(prefix);
+        let suffix_l = fold_key(suffix);
+        let alt_l = alt_suffix.as_deref().map(fold_key);
         for e in rd.flatten() {
             let fname = e.file_name().to_string_lossy().into_owned();
-            let lower = volume_fold_key(&fname);
-            let prefix_l = volume_fold_key(prefix);
-            let suffix_l = volume_fold_key(suffix);
+            let lower = fold_key(&fname);
             let stripped = lower.strip_prefix(&prefix_l).and_then(|s| {
                 if suffix_l.is_empty() {
-                    Some(s.to_string())
+                    Some(s)
                 } else if let Some(m) = s.strip_suffix(&suffix_l) {
-                    Some(m.to_string())
-                } else if let Some(alt) = &alt_suffix {
-                    s.strip_suffix(&volume_fold_key(alt)).map(|m| m.to_string())
+                    Some(m)
+                } else if let Some(alt) = &alt_l {
+                    s.strip_suffix(alt.as_str())
                 } else {
                     None
                 }
             });
-            if let Some(mid) = stripped.as_deref() {
+            if let Some(mid) = stripped {
                 if !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit()) {
-                    if let Ok(n) = mid.parse::<u32>() {
-                        nums.push(n);
-                    }
+                    // Saturate, never drop: a number past
+                    // the volume range is a stale part
+                    // proving a gap, not an absent one.
+                    nums.push(mid.parse::<u32>().unwrap_or(u32::MAX));
                 }
             }
         }
@@ -12594,9 +12720,10 @@ fn rar_part_siblings(path: &Path, stem: &str) -> Vec<(u32, PathBuf)> {
             rest.strip_suffix(".rar").or_else(|| rest.strip_suffix(".exe"))
         }) {
             if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-                if let Ok(n) = digits.parse::<u32>() {
-                    out.push((n, p));
-                }
+                // Saturate like the old-naming scan: an
+                // overflow number is a gap in the set,
+                // never a part that does not exist.
+                out.push((digits.parse::<u32>().unwrap_or(u32::MAX), p));
             }
         }
     }
@@ -12674,7 +12801,7 @@ fn rar_payload_state(path: &Path) -> Option<(Option<bool>, bool)> {
         let mut hp = 0usize;
         let htype = read_vint(&header, &mut hp)?;
         if htype == 4 {
-            if hsize > 1024 {
+            if !rar5_encryption_header_well_formed(&header) {
                 return None;
             }
             return Some((None, true));
@@ -12721,8 +12848,24 @@ fn rar_payload_state(path: &Path) -> Option<(Option<bool>, bool)> {
 /// First missing volume number in `present` at or after `from`,
 /// when a later volume exists (a gap), else None.
 fn volume_gap(present: &[(u32, PathBuf)], from: u32) -> Option<u32> {
-    let max = present.iter().map(|(n, _)| *n).max()?;
-    (from..=max).find(|n| !present.iter().any(|(p, _)| p == n))
+    // Sorted walk, never a range scan: a sibling numbered
+    // near u32::MAX (or a saturated overflow name) must
+    // not turn the gap check into billions of probes
+    // against the present list.
+    let mut nums: Vec<u32> = present.iter().map(|(n, _)| *n).collect();
+    nums.sort_unstable();
+    nums.dedup();
+    let mut expect = from;
+    for n in nums {
+        if n < expect {
+            continue;
+        }
+        if n > expect {
+            return Some(expect);
+        }
+        expect = expect.saturating_add(1);
+    }
+    None
 }
 
 fn check_volume_path(path: &Path) -> io::Result<()> {
@@ -12811,7 +12954,7 @@ fn check_volume_path(path: &Path) -> io::Result<()> {
                 make(expect).display()
             )));
         }
-        expect = n + 1;
+        expect = n.saturating_add(1);
     }
     Ok(())
 }
@@ -12882,17 +13025,19 @@ fn is_volume_set(path: &Path) -> bool {
     // Spanned ZIP: vol.z01 beside vol.zip, or vol.zip.001.
     if ends_with_ci(&name, ".zip") {
         let zip_stem = &name[..name.len() - 4];
+        // Fold keys like every other sibling comparison,
+        // computed once for the stem.
+        let stem_l = fold_key(zip_stem);
         for (f, _) in sibling_entries(path) {
             // Same fold as the set scans: a part under a
             // spelling the filesystem equates with the stem
             // still makes this a set.
-            let f = volume_fold_key(&f);
-            let stem_l = volume_fold_key(zip_stem);
+            let f = fold_key(&f);
             let spanned = f
-                .strip_prefix(&format!("{stem_l}.Z"))
+                .strip_prefix(&format!("{stem_l}.z"))
                 .is_some_and(|d| d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit()));
             if spanned
-                || f == format!("{stem_l}.ZIP.001")
+                || f == format!("{stem_l}.zip.001")
                 || f == format!("{stem_l}.001")
             {
                 return true;
@@ -13350,7 +13495,11 @@ fn volume_marker_evidence(
     family: VolumeFamily,
     invoked: &str,
 ) -> bool {
-    let other = |name: &String| !name.eq_ignore_ascii_case(invoked);
+    // Fold comparison, like the marker collection: a
+    // part1 spelled with a fold variant of the invoked
+    // name is the invoked file, not another volume.
+    let invoked_fold = fold_key(invoked);
+    let other = |name: &String| fold_key(name) != invoked_fold;
     match family {
         VolumeFamily::Rar => {
             markers.old.iter().any(|(_, n)| other(n))
@@ -32422,16 +32571,24 @@ fn hp_rar5_payload_proof(
     bp += 1;
     let salt: [u8; 16] = body.get(bp..bp + 16)?.try_into().ok()?;
     bp += 16;
-    let (key, _hash_key, check) = rar5_keys(pw, &salt, kdf);
-    if flags & 0x0001 != 0 {
+    // Exact record shape before derivation: a damaged
+    // header must not spend KDF work on its way to a
+    // trailing-bytes refusal.
+    let stored = if flags & 0x0001 != 0 {
         let stored: [u8; 12] = body.get(bp..bp + 12)?.try_into().ok()?;
         bp += 12;
+        Some(stored)
+    } else {
+        None
+    };
+    if bp != body.len() {
+        return None;
+    }
+    let (key, _hash_key, check) = rar5_keys(pw, &salt, kdf);
+    if let Some(stored) = stored {
         if !password_check_matches(&check, &stored) {
             return None;
         }
-    }
-    if bp != body.len() {
-        return None;
     }
     let mut pos = offset + 8 + p as u64 + hsize as u64;
     let mut main: Option<(bool, bool)> = None;
@@ -34753,17 +34910,22 @@ fn disk_image_signature(path: &Path) -> Option<&'static str> {
 /// ISO volume descriptor type) use it, so random garbage
 /// does not refuse on a two-byte coincidence.
 fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
-    fn scan(buf: &[u8], final_chunk: bool) -> Option<&'static str> {
+    fn scan(
+        buf: &[u8],
+        final_chunk: bool,
+        arj_validations: &mut u32,
+        header_validations: &mut u32,
+    ) -> Option<&'static str> {
         // ARJ candidates cost a CRC over up to 2600 bytes
-        // each; a chunk packed with forged candidates must
+        // each; a file packed with forged candidates must
         // not amplify the scan without bound. Overflow is
         // unjudged, and unjudged counts as a payload here:
         // the caller refuses to rebuild over it either way.
         // The same budget covers candidates whose
         // validation scans a whole header (tar and the
-        // container forms with a field scan).
-        let mut arj_validations = 0u32;
-        let mut header_validations = 0u32;
+        // container forms with a field scan). The counters
+        // live across chunks: a per-chunk budget would let
+        // a 512 MiB file spend it hundreds of times over.
         let mut i = 0usize;
         while i < buf.len() {
             let rest = &buf[i..];
@@ -34782,8 +34944,8 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
             if rest[0] == 0x60 && rest.starts_with(&[0x60, 0xea]) && rest.len() >= 8 {
                 let basic = u16::from_le_bytes([rest[2], rest[3]]) as usize;
                 if (30..=2600).contains(&basic) && rest.len() >= 8 + basic {
-                    arj_validations += 1;
-                    if arj_validations > 4096 {
+                    *arj_validations += 1;
+                    if *arj_validations > 4096 {
                         return Some("ARJ");
                     }
                     if crc32(&rest[4..4 + basic]) == u32le(rest, 4 + basic)
@@ -34822,8 +34984,8 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
                 return Some("ZIP");
             }
             if expensive_container_candidate(rest) {
-                header_validations += 1;
-                if header_validations > 4096 {
+                *header_validations += 1;
+                if *header_validations > 4096 {
                     return Some("container");
                 }
             }
@@ -34872,8 +35034,8 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
                 && rest[0] != 0
                 && rest[500..512].iter().all(|b| *b == 0)
             {
-                header_validations += 1;
-                if header_validations > 4096 {
+                *header_validations += 1;
+                if *header_validations > 4096 {
                     return Some("tar");
                 }
                 if tar_header_plausible(&rest[..512]) {
@@ -34906,10 +35068,17 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
     let mut tail: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; 1024 * 1024];
     let mut scanned: u64 = 0;
+    let mut arj_validations = 0u32;
+    let mut header_validations = 0u32;
     loop {
         let n = file.read(&mut chunk).ok()?;
         if n == 0 {
-            return scan(&tail, true);
+            return scan(
+                &tail,
+                true,
+                &mut arj_validations,
+                &mut header_validations,
+            );
         }
         scanned += n as u64;
         if scanned > 512 * 1024 * 1024 {
@@ -34920,7 +35089,12 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
         }
         let mut data = tail.clone();
         data.extend_from_slice(&chunk[..n]);
-        if let Some(label) = scan(&data, false) {
+        if let Some(label) = scan(
+            &data,
+            false,
+            &mut arj_validations,
+            &mut header_validations,
+        ) {
             return Some(label);
         }
         let keep = 8192.min(data.len());
@@ -42201,20 +42375,27 @@ fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<bool> {
         .try_into()
         .unwrap();
     bp += 16;
-    let (key, _hash_key, check) = rar5_keys(&pw, &salt, kdf);
-    if flags & 0x0001 != 0 {
+    // Exact record shape before derivation, as in the
+    // decoder: damaged headers refuse without KDF work.
+    let stored = if flags & 0x0001 != 0 {
         let stored: [u8; 12] = body
             .get(bp..bp + 12)
             .ok_or_else(|| bad("corrupt RAR5 encryption header"))?
             .try_into()
             .unwrap();
         bp += 12;
+        Some(stored)
+    } else {
+        None
+    };
+    if bp != body.len() {
+        return Err(bad("corrupt RAR5 encryption header"));
+    }
+    let (key, _hash_key, check) = rar5_keys(&pw, &salt, kdf);
+    if let Some(stored) = stored {
         if !password_check_matches(&check, &stored) {
             return Err(bad_password("wrong password for header-encrypted archive"));
         }
-    }
-    if bp != body.len() {
-        return Err(bad("corrupt RAR5 encryption header"));
     }
     let mut out = io::BufWriter::new(out_file);
     out.write_all(&sig)?;
@@ -44652,6 +44833,47 @@ fn rar5_kdf_in_range(kdf: u8) -> bool {
     kdf <= 24
 }
 
+/// True when a RAR5 header is exactly the fixed encryption
+/// record the decoder accepts: type 4, no extra or data
+/// area, version 0, known flags, a KDF count in range, and
+/// the exact length those fields imply. Probes that only
+/// look at the type byte would call a forged type-4 header
+/// with a valid CRC header encryption and steer callers
+/// into key derivation or volume verdicts it cannot
+/// support, so every probe shares this one shape check.
+pub(crate) fn rar5_encryption_header_well_formed(header: &[u8]) -> bool {
+    let mut hp = 0usize;
+    if read_vint(header, &mut hp) != Some(4) {
+        return false;
+    }
+    let Some(hflags) = read_vint(header, &mut hp) else {
+        return false;
+    };
+    if hflags & 0x0003 != 0 {
+        return false;
+    }
+    if read_vint(header, &mut hp) != Some(0) {
+        return false;
+    }
+    let Some(flags) = read_vint(header, &mut hp) else {
+        return false;
+    };
+    if flags & !0x0001 != 0 {
+        return false;
+    }
+    let Some(&kdf) = header.get(hp) else {
+        return false;
+    };
+    if !rar5_kdf_in_range(kdf) {
+        return false;
+    }
+    hp += 1 + 16;
+    if flags & 0x0001 != 0 {
+        hp += 12;
+    }
+    hp == header.len()
+}
+
 /// Constant-time password-check comparison: the stored
 /// value is archive-controlled, so an early-exit compare
 /// would leak how many leading bytes matched.
@@ -44670,22 +44892,51 @@ fn password_check_matches(derived: &[u8; 12], stored: &[u8; 12]) -> bool {
 /// plain-header encrypted archive does not leak content identity
 /// through its CRC32/BLAKE2 values.
 fn rar5_keys(password: &str, salt: &[u8; 16], kdf: u8) -> ([u8; 32], [u8; 32], [u8; 12]) {
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
+    use sha2::{Digest, Sha256};
     // The count byte comes from an untrusted header on
     // some paths: past the decoder's own limit the shift
     // below would overflow and the iteration count would
     // hang the process. Clamping derives the wrong keys,
     // so the password check fails closed instead.
     let kdf = kdf.min(24);
+    // The HMAC key pads are hashed once and the digest
+    // states cloned per round: rebuilding an HMAC from
+    // the password every round re-hashes a long password
+    // 2^kdf times, so derivation time grew with password
+    // length instead of only with the round count.
     let pw = password.as_bytes();
+    let mut key_block = [0u8; 64];
+    if pw.len() > 64 {
+        let hashed = Sha256::digest(pw);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..pw.len()].copy_from_slice(pw);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    wipe_bytes(&mut key_block);
+    let inner0 = Sha256::new().chain_update(ipad);
+    let outer0 = Sha256::new().chain_update(opad);
+    wipe_bytes(&mut ipad);
+    wipe_bytes(&mut opad);
+    let hmac = |parts: &[&[u8]]| -> [u8; 32] {
+        let mut inner = inner0.clone();
+        for part in parts {
+            inner.update(part);
+        }
+        outer0
+            .clone()
+            .chain_update(inner.finalize())
+            .finalize()
+            .into()
+    };
     let mut msg = salt.to_vec();
     msg.extend_from_slice(&1u32.to_be_bytes());
-    let mut u = {
-        let mut m = Hmac::<Sha256>::new_from_slice(pw).unwrap();
-        m.update(&msg);
-        m.finalize().into_bytes()
-    };
+    let mut u: [u8; 32] = hmac(&[&msg]);
     let mut t = u;
     let total = (1u32 << kdf) + 32;
     // A count of 0 is one iteration: the key is the first
@@ -44698,9 +44949,7 @@ fn rar5_keys(password: &str, salt: &[u8; 16], kdf: u8) -> ([u8; 32], [u8; 32], [
     }
     let mut hash_key = [0u8; 32];
     for i in 2..=total {
-        let mut m = Hmac::<Sha256>::new_from_slice(pw).unwrap();
-        m.update(&u);
-        u = m.finalize().into_bytes();
+        u = hmac(&[&u]);
         for j in 0..32 {
             t[j] ^= u[j];
         }
@@ -44715,7 +44964,6 @@ fn rar5_keys(password: &str, salt: &[u8; 16], kdf: u8) -> ([u8; 32], [u8; 32], [
     for i in 0..8 {
         check[i] = t[i] ^ t[i + 8] ^ t[i + 16] ^ t[i + 24];
     }
-    use sha2::Digest;
     let digest = Sha256::digest(&check[..8]);
     check[8..].copy_from_slice(&digest[..4]);
     // Intermediates hold derived key material; do not leave
@@ -52597,11 +52845,69 @@ mod tests {
     }
 
     #[test]
+    fn encryption_header_shape_is_exact() {
+        // Type, header flags, version, flags, KDF count,
+        // salt: the fixed record, with and without the
+        // password check.
+        let mut header = vec![4, 0, 0, 0, 15];
+        header.extend_from_slice(&[7u8; 16]);
+        assert!(rar5_encryption_header_well_formed(&header));
+        let mut checked = vec![4, 0, 0, 1, 15];
+        checked.extend_from_slice(&[7u8; 28]);
+        assert!(rar5_encryption_header_well_formed(&checked));
+        // Trailing bytes, an out-of-range KDF count, unknown
+        // flags, and an extra area are all damaged records,
+        // never header encryption.
+        let mut trailing = header.clone();
+        trailing.push(0);
+        assert!(!rar5_encryption_header_well_formed(&trailing));
+        let mut forged_kdf = header.clone();
+        forged_kdf[4] = 25;
+        assert!(!rar5_encryption_header_well_formed(&forged_kdf));
+        let mut unknown_flags = header.clone();
+        unknown_flags[3] = 2;
+        assert!(!rar5_encryption_header_well_formed(&unknown_flags));
+        let mut extra_area = header;
+        extra_area[1] = 1;
+        assert!(!rar5_encryption_header_well_formed(&extra_area));
+    }
+
+    #[test]
+    fn command_arity_and_alias_case() {
+        let args = |words: &[&str]| -> Vec<String> {
+            words.iter().map(|w| w.to_string()).collect()
+        };
+        // Batch/list/test commands with no archive refuse
+        // instead of succeeding over nothing.
+        for cmd in ["l", "v", "t", "extract-to", "extract-each", "extract-here-batch"] {
+            let err = run(&args(&[cmd])).unwrap_err().to_string();
+            assert!(err.contains("needs an archive"), "{cmd}: {err}");
+        }
+        // Long aliases fold case like short commands.
+        let err = run(&args(&["LIST", "no-such-archive-1047.rar"]))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("unknown command"), "{err}");
+        // Extra arguments refuse for config/profile
+        // subactions instead of being silently dropped.
+        for words in [
+            vec!["config", "set", "level", "5", "extra"],
+            vec!["profile", "delete", "someone", "extra"],
+            vec!["profile", "list", "extra"],
+            vec!["CONFIG", "SET", "level", "5", "extra"],
+        ] {
+            assert!(run(&args(&words)).is_err(), "{words:?}");
+        }
+    }
+
+    #[test]
     fn volume_gap_renamed_hp_and_rar4_guards() {
         let dir = unique_temp_dir("rustrar-volgap").unwrap();
         let hp_bytes = | | {
             let mut b = b"Rar!\x1a\x07\x01\x00".to_vec();
-            b.extend_from_slice(&rar5_block(4, 0, None, None, &[0u8; 16]));
+            // Version, flags, KDF count, salt: the exact
+            // fixed encryption-header record.
+            b.extend_from_slice(&rar5_block(4, 0, None, None, &[0u8; 19]));
             b
         };
         // Lone header-encrypted part1: the volume flag is
@@ -52655,6 +52961,31 @@ mod tests {
         fs::write(dir.join("span.zip"), b"zip").unwrap();
         fs::write(dir.join("span.z02"), b"span").unwrap();
         assert!(is_volume_set(&dir.join("span.zip")));
+        // A part numbered near the u32 ceiling reports
+        // the first gap immediately, and an overflow
+        // number saturates instead of vanishing.
+        assert_eq!(
+            volume_gap(&[(u32::MAX, PathBuf::from("x"))], 2),
+            Some(2)
+        );
+        assert_eq!(
+            volume_gap(
+                &[(2, PathBuf::from("x")), (u32::MAX, PathBuf::from("y"))],
+                2
+            ),
+            Some(3)
+        );
+        fs::write(dir.join("huge.part1.rar"), b"first").unwrap();
+        fs::write(dir.join("huge.part999999999999.rar"), b"stale").unwrap();
+        let err = check_volume_path(&dir.join("huge.part1.rar")).unwrap_err();
+        assert!(err.to_string().contains("huge.part2.rar"), "{err}");
+        // Fold-variant siblings are the same set: a sharp-s
+        // stem with an ss-spelled later part still gaps.
+        fs::write(dir.join("stra\u{00df}.zip.001"), b"first").unwrap();
+        fs::write(dir.join("strass.zip.003"), b"third").unwrap();
+        let err = check_volume_path(&dir.join("stra\u{00df}.zip.001"))
+            .unwrap_err();
+        assert!(err.to_string().contains("002"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -52986,7 +53317,7 @@ mod tests {
         let hp_bytes = |main_flags: u64| {
             let mut b = b"Rar!\x1a\x07\x01\x00".to_vec();
             if main_flags == u64::MAX {
-                b.extend_from_slice(&rar5_block(4, 0, None, None, &[0u8; 16]));
+                b.extend_from_slice(&rar5_block(4, 0, None, None, &[0u8; 19]));
             } else {
                 b.extend_from_slice(&rar5_block(1, 0, None, None, &[main_flags as u8]));
                 b.extend_from_slice(&rar5_block(5, 0, None, None, &[0]));
@@ -59837,6 +60168,18 @@ mod tests {
             rar5_keys("pw", &salt, 255),
             rar5_keys("pw", &salt, 24)
         );
+        // A password past the HMAC block size takes the
+        // hashed-key path and still derives the PBKDF2
+        // block exactly (known answer for 5000 x's, salt
+        // of 7s, one iteration).
+        let (long_key, _, _) = rar5_keys(&"x".repeat(5000), &salt, 0);
+        assert_eq!(
+            long_key
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+            "6d221f39007ed0849aece701724fdb1c6f863569e7de2e7548664037bf3c8ad5"
+        );
 
         // The small stub is not chosen for names its own
         // extraction refuses.
@@ -60507,6 +60850,23 @@ mod tests {
         assert_eq!(bundle["favorites"]["fav0"], "/tmp");
         fs::write(&import, "just some notes\n").unwrap();
         assert!(read_settings_import(&import).is_err());
+        // Bundle entries the line-based stores cannot
+        // carry refuse whole instead of importing with
+        // them silently dropped.
+        for text in [
+            "level = 2\n[extra]\nbad-key=dark\n",
+            "level = 2\n[extra]\ntheme=da\\nrk\n",
+            "level = 2\n[favorites]\nnote=/tmp\n",
+            "level = 2\n[favorites]\nfav0=\n",
+            // A slot index past usize and two spellings of
+            // one slot with different paths would drop or
+            // shadow an entry in the favorites reader.
+            "level = 2\n[favorites]\nfav99999999999999999999999=/tmp\n",
+            "level = 2\n[favorites]\nfav01=/tmp\nfav1=/var\n",
+        ] {
+            fs::write(&import, text).unwrap();
+            assert!(read_settings_import(&import).is_err(), "{text:?}");
+        }
         fs::write(&import, vec![b'x'; 16 * 1024 * 1024 + 1]).unwrap();
         assert!(read_settings_import(&import).is_err());
         // The writer refuses an oversized existing file

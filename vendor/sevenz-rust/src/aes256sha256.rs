@@ -114,6 +114,54 @@ impl<R: Read + Seek> Seek for Aes256Sha256Decoder<R> {
     }
 }
 
+/// Aggregate key-derivation work budget for one archive
+/// pass, in bytes fed to SHA-256. The derivation hashes
+/// salt + password + counter on every cycle, so its cost
+/// is cycles x password length: a long password, a forged
+/// cycle count, or many folders each carrying their own
+/// AES coder all multiply the same way, and a per-folder
+/// cap alone lets a small archive demand unbounded
+/// hashing. 2 GiB of hashing is far past any real archive
+/// (the usual cycle count with an ordinary password is
+/// tens of MiB) and still bounds a forged one to seconds.
+/// Identical coder properties under the same password
+/// derive once and reuse the key, so duplicated folders
+/// cost nothing extra. The budget resets when a new
+/// archive is opened or written (see `reset_kdf_budget`).
+const KDF_WORK_BUDGET: u64 = 1 << 31;
+const KDF_CACHE_ENTRIES: usize = 64;
+
+struct KdfState {
+    work: u64,
+    // (SHA-256 of the password, coder properties, key, IV).
+    // The password itself is never retained.
+    cache: Vec<([u8; 32], Vec<u8>, [u8; 32], [u8; 16])>,
+}
+
+thread_local! {
+    static KDF_STATE: std::cell::RefCell<KdfState> =
+        const { std::cell::RefCell::new(KdfState { work: 0, cache: Vec::new() }) };
+}
+
+/// Start a fresh aggregate derivation budget, dropping any
+/// cached keys. Called when an archive is opened or a new
+/// one is written, so one archive's folders share a budget
+/// and the next archive is not charged for the last.
+pub fn reset_kdf_budget() {
+    KDF_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.work = 0;
+        for (_, _, key, _) in state.cache.iter_mut() {
+            for byte in key.iter_mut() {
+                // SAFETY: volatile writes keep the wipe from
+                // being optimized away; the buffer is valid.
+                unsafe { std::ptr::write_volatile(byte, 0) };
+            }
+        }
+        state.cache.clear();
+    });
+}
+
 fn get_aes_key(properties: &[u8], password: &[u8]) -> Result<([u8; 32], [u8; 16]), crate::Error> {
     if properties.len() < 2 {
         return Err(crate::Error::other("AES256 properties too shart"));
@@ -150,6 +198,47 @@ fn get_aes_key(properties: &[u8], password: &[u8]) -> Result<([u8; 32], [u8; 16]
         aes_key[salt_size..n + salt_size].copy_from_slice(&password[0..n]);
         aes_key
     } else {
+        // Charge the aggregate budget before deriving, and
+        // reuse an identical derivation instead of paying
+        // for it again per folder.
+        let password_hash: [u8; 32] = sha2::Sha256::digest(password).into();
+        let cached = KDF_STATE.with(|state| {
+            state
+                .borrow()
+                .cache
+                .iter()
+                .find(|(hash, props, _, _)| {
+                    *hash == password_hash && props.as_slice() == properties
+                })
+                .map(|(_, _, key, cached_iv)| (*key, *cached_iv))
+        });
+        if let Some((key, cached_iv)) = cached {
+            return Ok((key, cached_iv));
+        }
+        // Charge at least one SHA-256 block per cycle: with
+        // a short password the per-cycle update overhead,
+        // not the byte count, is the real cost, and charging
+        // bytes alone would let many high-cycle folders
+        // through under the budget.
+        let work = (salt_size as u64 + password.len() as u64 + 8)
+            .max(64)
+            .checked_mul(1u64 << num_cycles_power)
+            .ok_or_else(|| {
+                crate::Error::other("AES256 key derivation work limit exceeded")
+            })?;
+        KDF_STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.work = state
+                .work
+                .checked_add(work)
+                .filter(|total| *total <= KDF_WORK_BUDGET)
+                .ok_or_else(|| {
+                    crate::Error::other(
+                        "AES256 key derivation work limit exceeded",
+                    )
+                })?;
+            Ok::<(), crate::Error>(())
+        })?;
         let mut sha = sha2::Sha256::default();
         let mut extra = [0u8; 8];
         for _ in 0..(1u32 << num_cycles_power) {
@@ -163,7 +252,21 @@ fn get_aes_key(properties: &[u8], password: &[u8]) -> Result<([u8; 32], [u8; 16]
                 }
             }
         }
-        sha.finalize().into()
+        let aes_key: [u8; 32] = sha.finalize().into();
+        KDF_STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            if state.cache.len() >= KDF_CACHE_ENTRIES {
+                let (_, _, mut evicted, _) = state.cache.remove(0);
+                for byte in evicted.iter_mut() {
+                    // SAFETY: see reset_kdf_budget.
+                    unsafe { std::ptr::write_volatile(byte, 0) };
+                }
+            }
+            state
+                .cache
+                .push((password_hash, properties.to_vec(), aes_key, iv));
+        });
+        aes_key
     };
     Ok((aes_key, iv))
 }
@@ -383,6 +486,36 @@ mod tests {
         }
         assert!(get_aes_key(&[0, 0], b"password").is_ok());
         assert!(get_aes_key(&[0x3f, 0], b"password").is_ok());
+    }
+
+    #[test]
+    fn aes_key_work_budget_covers_long_passwords_and_aggregate() {
+        reset_kdf_budget();
+        // A 1 MiB password at a modest cycle count hashes
+        // gigabytes: refused before deriving, not after.
+        let long = vec![b'x'; 1024 * 1024];
+        assert!(get_aes_key(&[12, 0], &long).is_err());
+        // An ordinary derivation succeeds and is cached:
+        // the identical coder under the same password
+        // reuses it even with the budget spent, while a
+        // different salt is charged and refused.
+        let first = get_aes_key(&[8, 0x10, 1], b"password").unwrap();
+        KDF_STATE.with(|state| state.borrow_mut().work = KDF_WORK_BUDGET);
+        assert_eq!(get_aes_key(&[8, 0x10, 1], b"password").unwrap(), first);
+        assert!(get_aes_key(&[8, 0x10, 2], b"password").is_err());
+        // A fresh archive pass resets the budget.
+        reset_kdf_budget();
+        assert!(get_aes_key(&[8, 0x10, 2], b"password").is_ok());
+        // Short passwords charge a block per cycle, not
+        // just their bytes: 2^20 cycles at 16 charged
+        // bytes would fit in the remaining 32 MiB, the
+        // per-cycle floor does not.
+        reset_kdf_budget();
+        KDF_STATE.with(|state| {
+            state.borrow_mut().work = KDF_WORK_BUDGET - 32 * 1024 * 1024;
+        });
+        assert!(get_aes_key(&[20, 0], b"password").is_err());
+        reset_kdf_budget();
     }
 
     #[cfg(feature = "compress")]
