@@ -2467,7 +2467,7 @@ fn literal_command(cmd: &str) -> bool {
     matches!(
         cmd.to_ascii_lowercase().as_str(),
         "c" | "comment" | "rn" | "rename" | "d" | "delete" | "cat" | "p" | "find" | "i"
-            | "config" | "profile" | "cw"
+            | "config" | "profile" | "cw" | "passwords"
     )
 }
 
@@ -3227,10 +3227,40 @@ pub(crate) fn read_capped_path(path: &Path, limit: usize) -> io::Result<Vec<u8>>
             path.display()
         )));
     }
+    // The metadata check and the open are by name: a path
+    // swapped for a FIFO between them would block the
+    // open until a writer appears, and a swap for a
+    // device would stream it. Open non-blocking and
+    // judge the opened file itself, so the swap refuses
+    // instead. A symlink to a regular file still reads.
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK, per platform (the value is not
+        // portable across Unix variants).
+        #[cfg(target_os = "linux")]
+        options.custom_flags(0o4000);
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        options.custom_flags(0x0004);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(bad(&format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
     let mut raw = Vec::new();
-    File::open(path)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut raw)?;
+    file.take(limit as u64 + 1).read_to_end(&mut raw)?;
     Ok(raw)
 }
 
@@ -6018,6 +6048,79 @@ pub fn cancel_requested() -> bool {
     CANCEL_REQUESTED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Aggregate key-derivation budget for one user operation.
+///
+/// Per-archive budgets reset whenever a reader is reopened:
+/// parallel extraction workers, per-entry reads, retries and
+/// multi-archive commands would each restart the count, so a
+/// flood archive could demand the per-archive maximum many
+/// times over in a single operation. While an operation guard
+/// is alive, every derivation charges this shared total in
+/// addition to its per-archive budget; worker threads spawned
+/// inside the operation charge the same total. The outermost
+/// guard resets the total, nested guards share it. Work done
+/// outside any guard keeps only the per-archive budget, so a
+/// long-lived GUI process does not accumulate work across
+/// separate operations.
+static KDF_OPERATION_WORK: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static KDF_OPERATION_DEPTH: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Iteration-equivalent cap for one operation. RAR5 charges
+/// its PBKDF2 iteration count; RAR4 charges a quarter of its
+/// SHA-1 round count, matching the relative cost of one
+/// HMAC-SHA256 iteration. The cap allows thousands of
+/// derivations at encoder counts and only a few at the
+/// forged maximum.
+pub const KDF_OPERATION_LIMIT: u64 = 1 << 26;
+
+pub struct KdfOperationGuard;
+
+impl KdfOperationGuard {
+    pub fn begin() -> Self {
+        if KDF_OPERATION_DEPTH
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            KDF_OPERATION_WORK
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            reset_rar5_kdf_budget();
+            sevenz_rust::reset_kdf_budget();
+        }
+        KdfOperationGuard
+    }
+}
+
+impl Drop for KdfOperationGuard {
+    fn drop(&mut self) {
+        KDF_OPERATION_DEPTH
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Charge one derivation against the operation budget.
+/// Returns false when the operation total would pass the
+/// cap; the caller refuses instead of deriving. Outside an
+/// operation this always succeeds and only the caller's
+/// per-archive budget applies.
+pub fn charge_kdf_operation(work: u64) -> bool {
+    if KDF_OPERATION_DEPTH.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        return true;
+    }
+    KDF_OPERATION_WORK
+        .fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |total| {
+                total
+                    .checked_add(work)
+                    .filter(|next| *next <= KDF_OPERATION_LIMIT)
+            },
+        )
+        .is_ok()
+}
+
 #[derive(Clone, Default)]
 pub struct Progress {
     /// Unpacked bytes processed so far.
@@ -7526,8 +7629,79 @@ fn first_volume_path(archive: &Path) -> PathBuf {
 /// replacement left it stale and unaccounted. The full
 /// fold, uppercased so the ".PART"/".RAR" pattern
 /// literals beside its call sites keep matching.
-fn volume_fold_key(name: &str) -> String {
+pub(crate) fn volume_fold_key(name: &str) -> String {
     fold_key(name.trim_end_matches('/')).to_uppercase()
+}
+
+/// Resolve one volume's candidate names against the
+/// directory, fold-aware: the set scans see a part under
+/// any fold-equivalent spelling (case, decomposition,
+/// Kelvin sign and friends), so the reader that opens
+/// the next volume must too, or a set the scans judge
+/// complete reports its next volume missing on a
+/// case-sensitive filesystem. More than one distinct
+/// file matching the candidates is ambiguous (duplicate
+/// spellings, or two naming schemes side by side) and
+/// refuses instead of picking the first. The directory
+/// scan is bounded; past the bound an exact candidate
+/// still resolves, since the set-level duplicate check
+/// is the primary guard there.
+pub(crate) fn resolve_volume_candidate(
+    candidates: &[PathBuf],
+) -> Result<Option<PathBuf>, Vec<PathBuf>> {
+    let Some(first) = candidates.first() else {
+        return Ok(None);
+    };
+    let dir = first
+        .parent()
+        .map(|d| d.to_path_buf())
+        .unwrap_or_default();
+    let scan_dir = if dir.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        dir.clone()
+    };
+    let wanted: Vec<String> = candidates
+        .iter()
+        .filter_map(|c| c.file_name())
+        .map(|name| volume_fold_key(&name.to_string_lossy()))
+        .collect();
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut scanned = 0usize;
+    if let Ok(rd) = fs::read_dir(&scan_dir) {
+        for entry in rd.flatten() {
+            scanned += 1;
+            if scanned > 1_000_000 {
+                break;
+            }
+            let name = entry.file_name();
+            if wanted
+                .iter()
+                .any(|w| *w == volume_fold_key(&name.to_string_lossy()))
+            {
+                let path = dir.join(&name);
+                if path.is_file() && !found.contains(&path) {
+                    found.push(path);
+                }
+            }
+        }
+    }
+    if found.is_empty() {
+        // No fold match in the scan (unreadable directory,
+        // or the scan bound stopped it): an exact
+        // candidate that exists still resolves.
+        for candidate in candidates {
+            if candidate.is_file() {
+                return Ok(Some(candidate.clone()));
+            }
+        }
+        return Ok(None);
+    }
+    if found.len() > 1 {
+        found.sort();
+        return Err(found);
+    }
+    Ok(found.into_iter().next())
 }
 
 /// Numbers of existing native RAR parts (`stem.partN.rar`) beside
@@ -9039,6 +9213,20 @@ pub(crate) fn read_settings_import(
     // silently dropped would report success over a
     // partial settings set.
     if let Some(bundle) = &bundle {
+        // A section no consumer reads would be silently
+        // dropped while import reports success over the
+        // rest: refuse the bundle whole instead. The core
+        // section appears under both its spellings.
+        if let Some(unknown) = bundle.keys().find(|section| {
+            !matches!(
+                section.as_str(),
+                "core" | "rustrar" | "extra" | "favorites"
+            )
+        }) {
+            return Err(bad(&format!(
+                "settings bundle carries an unknown section [{unknown}] that cannot be imported"
+            )));
+        }
         if let Some(extra) = bundle.get("extra") {
             // Alias spellings of one key collapse by
             // design; only an entry that cannot be stored
@@ -9064,13 +9252,7 @@ pub(crate) fn read_settings_import(
                 std::collections::BTreeMap::new();
             let mut unrepresentable = false;
             for (k, v) in favorites {
-                let index = k.strip_prefix("fav").and_then(|n| {
-                    if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
-                        n.parse::<usize>().ok()
-                    } else {
-                        None
-                    }
-                });
+                let index = batch2::favorite_slot(k);
                 match index {
                     Some(index) if !v.is_empty() && !v.contains(['\n', '\r']) => {
                         if let Some(existing) = slots.insert(index, v) {
@@ -10397,6 +10579,10 @@ fn ini_default_switches(raw_args: &[String]) -> io::Result<Vec<String>> {
 
 fn run(raw_args: &[String]) -> io::Result<()> {
     reset_cancel();
+    // One CLI invocation is one operation for the aggregate
+    // key-derivation budget: every archive, volume, worker
+    // and retry below charges the same total.
+    let _kdf_operation = KdfOperationGuard::begin();
     // -ierr state is per operation: ambient environment
     // first, then the effective switches parsed below.
     // A previous operation's switch must not redirect
@@ -12589,14 +12775,63 @@ fn rar_offset_between(path: &Path, start: u64, limit: u64) -> Option<u64> {
 /// budget, or the payload may sit past the scan cap): a
 /// caller that would destroy or strip bytes on a "no
 /// payload" verdict must refuse instead of trusting it.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum RarOffsetScan {
     Found(u64),
     None,
     Inconclusive,
 }
 
+/// Cached front end for the bounded payload scan. One
+/// operation scans the same file repeatedly (format
+/// detection, SFX offset, volume state, mutation
+/// planning), and each scan carries its own validation
+/// budget, so a candidate flood would be re-judged at
+/// full cost every time. Results are keyed by file
+/// identity and scan range: an unchanged file is judged
+/// once, any replacement or edit rescans.
 fn rar_offset_between_checked(path: &Path, start: u64, limit: u64) -> RarOffsetScan {
+    thread_local! {
+        static CACHE: std::cell::RefCell<
+            Vec<(ArchiveIdentity, u64, u64, RarOffsetScan)>,
+        > = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let identity = archive_identity(path)
+        .ok()
+        .filter(|id| id.stable.is_some());
+    if let Some(id) = identity {
+        let hit = CACHE.with(|cache| {
+            cache
+                .borrow()
+                .iter()
+                .find(|(cached, s, l, _)| {
+                    *cached == id && *s == start && *l == limit
+                })
+                .map(|(_, _, _, scan)| *scan)
+        });
+        if let Some(scan) = hit {
+            return scan;
+        }
+    }
+    let scan = rar_offset_between_uncached(path, start, limit);
+    if let Some(id) = identity {
+        if archive_identity(path).ok() == Some(id) {
+            CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                cache.retain(|(cached, s, l, _)| {
+                    !(*cached == id && *s == start && *l == limit)
+                });
+                if cache.len() >= 32 {
+                    cache.remove(0);
+                }
+                cache.push((id, start, limit, scan));
+            });
+        }
+    }
+    scan
+}
+
+fn rar_offset_between_uncached(path: &Path, start: u64, limit: u64) -> RarOffsetScan {
     // The candidate must start strictly before the limit:
     // a stub whose image ends exactly where its payload
     // begins scans an empty overlay, and the payload at
@@ -13605,13 +13840,28 @@ fn old_volume_parts(path: &Path) -> Option<(String, Vec<PathBuf>)> {
     if !ends_with_ci(&name, ".rar") || is_rar_volume_name(&name) {
         return None;
     }
-    if !old_volume_path(path, 2).is_file() {
+    // Actual sibling paths from the fold-aware scan, not
+    // constructed spellings: a fold-variant .r00 is part
+    // two to every set scan, so it is part two here.
+    // Duplicate spellings of one part keep the first;
+    // the volume check refuses the set before use.
+    let stem = &name[..name.len() - 4];
+    let siblings = old_part_siblings(path, stem);
+    if !siblings.iter().any(|(volume, _)| *volume == 2) {
         return None;
     }
     let mut parts = vec![path.to_path_buf()];
     let mut part = 2u32;
-    while old_volume_path(path, part).is_file() && part <= 10000 {
-        parts.push(old_volume_path(path, part));
+    while part <= 10000 {
+        let Some((_, sibling)) =
+            siblings.iter().find(|(volume, _)| *volume == part)
+        else {
+            break;
+        };
+        if !sibling.is_file() {
+            break;
+        }
+        parts.push(sibling.clone());
         part += 1;
     }
     Some((name, parts))
@@ -14595,15 +14845,22 @@ fn volume_parts(path: &Path) -> Option<(String, Vec<PathBuf>)> {
     let mut parts = Vec::new();
     let mut n = 1u32;
     loop {
-        let p = dir.join(format!("{prefix}{n:0width$}{suffix}"));
-        if p.is_file() {
-            parts.push(p);
-            n += 1;
-            if n > 10000 {
-                break;
+        // Resolve the actual sibling path fold-aware, as
+        // the set scans see it: constructing the exact
+        // spelling missed a fold-variant part and silently
+        // truncated the reassembly at the gap. Duplicate
+        // spellings stop the chain here; the volume check
+        // refuses the set before reassembly.
+        let candidate = dir.join(format!("{prefix}{n:0width$}{suffix}"));
+        match resolve_volume_candidate(&[candidate]) {
+            Ok(Some(p)) => {
+                parts.push(p);
+                n += 1;
+                if n > 10000 {
+                    break;
+                }
             }
-        } else {
-            break;
+            _ => break,
         }
     }
     if parts.is_empty() {
@@ -22028,6 +22285,10 @@ pub fn archive_snapshot_copy(
 pub fn list_entry_infos_snapshot(
     path: &Path,
 ) -> io::Result<(Vec<EntryInfo>, ArchiveIdentity)> {
+    // Opening an archive in the GUI is its own operation
+    // when not already inside one, so repeated opens do
+    // not accumulate derivation work across the session.
+    let _kdf_operation = KdfOperationGuard::begin();
     if let Some((copy, identity)) = archive_snapshot_copy(path)? {
         let infos = list_entry_infos_verified(&copy);
         let _ = fs::remove_file(&copy);
@@ -22777,8 +23038,10 @@ fn rar_entry_infos_native_impl<A: NativeArchive>(
     mut archive: A,
     partial: bool,
 ) -> io::Result<(Vec<EntryInfo>, Option<String>)> {
-    let link_targets = rar5_link_targets(path);
-    let entry_times = rar5_entry_times(path);
+    // One metadata walk for both link targets and entry
+    // times; separate walks re-read every header and the
+    // times walk did not follow an SFX payload offset.
+    let (link_targets, entry_times) = rar5_scan_metadata(path);
     let mut out = Vec::new();
     let mut partial_err: Option<String> = None;
     loop {
@@ -22793,6 +23056,15 @@ fn rar_entry_infos_native_impl<A: NativeArchive>(
                 return Err(e);
             }
         };
+        // Listing collects every entry; bound the total
+        // across the whole volume set, matching the ZIP
+        // central-directory entry cap, so a header flood
+        // refuses instead of growing without limit.
+        if out.len() >= 5_000_000 {
+            return Err(bad(
+                "archive has too many entries to list (over 5000000)",
+            ));
+        }
         let index = out.len();
         let name = normalize_entry_name(&decode_raw_name(e.name_bytes()));
         let link = link_targets.get(&name).cloned().or_else(|| {
@@ -38068,6 +38340,7 @@ fn copy_entry_to_writer(
 }
 
 pub fn read_entry_bytes(path: &Path, entry_name: &str) -> io::Result<Vec<u8>> {
+    let _kdf_operation = KdfOperationGuard::begin();
     // Cap in-memory reads; large entries must be extracted/streamed.
     let infos = list_entry_infos(path)?;
     let wanted = normalize_entry_name(entry_name);
@@ -43504,6 +43777,12 @@ fn rar5_scan_metadata(
     }
     let mut header: Vec<u8> = Vec::new();
     let mut pos: u64 = offset + 8;
+    // Aggregate walk budget, matching the service scan:
+    // past it the metadata is best-effort partial (the
+    // decoder listing itself is unaffected) instead of
+    // an unbounded second pass over a header flood.
+    let mut blocks = 0usize;
+    let mut header_bytes = 0u64;
     loop {
         if f.seek(SeekFrom::Start(pos)).is_err() {
             break;
@@ -43517,6 +43796,11 @@ fn rar5_scan_metadata(
         let mut p = 4usize;
         let Some(hsize) = read_vint(&prefix[..n], &mut p) else { break };
         if hsize == 0 || hsize > 2 * 1024 * 1024 {
+            break;
+        }
+        blocks += 1;
+        header_bytes = header_bytes.saturating_add(hsize + 256);
+        if blocks > 2_000_000 || header_bytes > 128 * 1024 * 1024 {
             break;
         }
         let header_start = pos + p as u64;
@@ -43643,142 +43927,6 @@ fn rar5_scan_metadata(
 
 fn rar5_link_targets(path: &Path) -> HashMap<String, (String, bool)> {
     rar5_scan_metadata(path).0
-}
-
-/// -tsc/-tsa: entry name -> (mtime, ctime, atime) from RAR5
-/// extra-area time records (type 3), unix seconds, 0 = not stored.
-/// The records are parsed directly, like the redirection
-/// records above.
-fn rar5_entry_times(path: &Path) -> HashMap<String, (i64, i64, i64)> {
-    let mut out = HashMap::new();
-    let Ok(mut f) = File::open(path) else { return out };
-    let mut sig = [0u8; 8];
-    if f.read_exact(&mut sig).is_err() || &sig != b"Rar!\x1a\x07\x01\x00" {
-        return out;
-    }
-    let mut pos: u64 = 8;
-    loop {
-        if f.seek(SeekFrom::Start(pos)).is_err() {
-            break;
-        }
-        // Header CRC (4) + size vint (<=10) + header (capped 2 MiB).
-        let mut prefix = [0u8; 14];
-        let Ok(n) = f.read(&mut prefix) else { break };
-        if n < 5 {
-            break;
-        }
-        let mut p = 4usize;
-        let Some(hsize) = read_vint(&prefix[..n], &mut p) else { break };
-        if hsize == 0 || hsize > 2 * 1024 * 1024 {
-            break;
-        }
-        let header_start = pos + p as u64;
-        let mut header = vec![0u8; hsize as usize];
-        if f.seek(SeekFrom::Start(header_start)).is_err()
-            || f.read_exact(&mut header).is_err()
-        {
-            break;
-        }
-        let mut crc_input = prefix[4..p].to_vec();
-        crc_input.extend_from_slice(&header);
-        if crc32(&crc_input) != u32le(&prefix, 0) {
-            break;
-        }
-        let mut hp = 0usize;
-        let (Some(htype), Some(hflags)) =
-            (read_vint(&header, &mut hp), read_vint(&header, &mut hp))
-        else {
-            break;
-        };
-        let mut extra_size = 0usize;
-        if hflags & 0x0001 != 0 {
-            match read_vint(&header, &mut hp) {
-                Some(v) => extra_size = v as usize,
-                None => break,
-            }
-        }
-        let mut data_size = 0u64;
-        if hflags & 0x0002 != 0 {
-            match read_vint(&header, &mut hp) {
-                Some(v) => data_size = v,
-                None => break,
-            }
-        }
-        if htype == 2 && extra_size > 0 && extra_size <= header.len() {
-            let extra = &header[header.len() - extra_size..];
-            // Entry name.
-            let name = (|| -> Option<String> {
-                let mut fp = hp;
-                let file_flags = read_vint(&header, &mut fp)?;
-                read_vint(&header, &mut fp)?;
-                read_vint(&header, &mut fp)?;
-                if file_flags & 0x0002 != 0 {
-                    fp += 4;
-                }
-                if file_flags & 0x0004 != 0 {
-                    fp += 4;
-                }
-                read_vint(&header, &mut fp)?;
-                read_vint(&header, &mut fp)?;
-                let name_len = read_vint(&header, &mut fp)? as usize;
-                let bytes = header.get(fp..fp.checked_add(name_len)?)?;
-                Some(normalize_entry_name(&decode_raw_name(bytes)))
-            })();
-            // Extra records: size vint, type vint, body.
-            let mut ep = 0usize;
-            while ep < extra.len() {
-                let Some(rec_size) = read_vint(extra, &mut ep) else { break };
-                let rec_start = ep;
-                let rec_end = rec_start.saturating_add(rec_size as usize);
-                if rec_end > extra.len() {
-                    break;
-                }
-                let mut rp = rec_start;
-                if let Some(rec_type) = read_vint(extra, &mut rp) {
-                    if rec_type == 3 {
-                        // Time record: flags (bit0 mtime, bit1 ctime,
-                        // bit2 atime, bit3 Unix format), then one
-                        // value per set bit in m/c/a order: u32 unix
-                        // seconds, or u64 FILETIME without bit3.
-                        let parsed = (|| -> Option<(i64, i64, i64)> {
-                            let flags = read_vint(extra, &mut rp)?;
-                            let count = (flags & 0x07).count_ones() as usize;
-                            let unix = rec_end - rp == count * 4;
-                            let mut take = |bit: u64| -> Option<i64> {
-                                if flags & bit == 0 {
-                                    return Some(0);
-                                }
-                                if unix {
-                                    let b = extra.get(rp..rp + 4)?;
-                                    rp += 4;
-                                    Some(u32::from_le_bytes(b.try_into().unwrap()) as i64)
-                                } else {
-                                    let b = extra.get(rp..rp + 8)?;
-                                    rp += 8;
-                                    let raw = u64::from_le_bytes(b.try_into().unwrap());
-                                    Some(((raw / 10_000_000).saturating_sub(11644473600)) as i64)
-                                }
-                            };
-                            Some((take(0x01)?, take(0x02)?, take(0x04)?))
-                        })();
-                        if let (Some(name), Some(times)) = (&name, parsed) {
-                            out.entry(name.clone()).or_insert(times);
-                        }
-                    }
-                }
-                ep = rec_end;
-            }
-        }
-        if htype == 5 || htype == 4 {
-            break;
-        }
-        let next = header_start + hsize + data_size;
-        if next <= pos {
-            break;
-        }
-        pos = next;
-    }
-    out
 }
 
 /// Walk RAR5 headers from disk, seeking over data areas (never
@@ -46940,10 +47088,30 @@ pub(crate) fn exhaust_rar5_kdf_budget_for_test() {
     });
 }
 
+/// Whether this exact derivation is already cached, so
+/// reusing it costs no derivation work and must not be
+/// charged again by a caller's per-archive budget.
+pub(crate) fn rar5_kdf_cached(password: &str, salt: &[u8; 16], kdf: u8) -> bool {
+    use sha2::{Digest, Sha256};
+    let password_hash: [u8; 32] =
+        Sha256::digest(password.as_bytes()).into();
+    RAR5_KDF_STATE.with(|state| {
+        state
+            .borrow()
+            .cache
+            .iter()
+            .any(|(hash, s, k, _)| {
+                *hash == password_hash && s == salt && *k == kdf
+            })
+    })
+}
+
 /// Derive RAR5 keys for an untrusted header, charged to
-/// the aggregate budget. None when the count is out of
-/// range or the budget is spent: the caller refuses
-/// before any derivation work happens.
+/// the aggregate budget and, on a cache miss, to the
+/// operation-wide budget shared with the other formats.
+/// None when the count is out of range or a budget is
+/// spent: the caller refuses before any derivation work
+/// happens.
 pub(crate) fn rar5_keys_charged(
     password: &str,
     salt: &[u8; 16],
@@ -46984,6 +47152,14 @@ pub(crate) fn rar5_keys_charged(
         }
     });
     if !charged {
+        return None;
+    }
+    // The same fresh derivation also charges the
+    // operation total, so reopening an archive, parallel
+    // workers, retries and further archives in one
+    // operation cannot each restart the budget. A cached
+    // derivation above returns before either charge.
+    if !charge_kdf_operation(work) {
         return None;
     }
     let keys = rar5_keys(password, salt, kdf);
@@ -55233,6 +55409,33 @@ mod tests {
         let err = check_volume_path(&dir.join("stra\u{00df}.zip.001"))
             .unwrap_err();
         assert!(err.to_string().contains("002"), "{err}");
+        // Fold-variant parts resolve to their actual
+        // paths for reassembly, not the constructed
+        // spelling: a complete fold set chains whole.
+        fs::write(dir.join("fold.zip.001"), b"one").unwrap();
+        fs::write(dir.join("FOLD.ZIP.002"), b"two").unwrap();
+        let (_, parts) = volume_parts(&dir.join("fold.zip.001")).unwrap();
+        assert_eq!(
+            parts,
+            [
+                dir.join("fold.zip.001"),
+                dir.join("FOLD.ZIP.002")
+            ]
+        );
+        // Duplicate spellings of one part are ambiguous,
+        // never first-wins.
+        fs::write(dir.join("fold.zip.002"), b"dupe").unwrap();
+        assert!(
+            resolve_volume_candidate(&[dir.join("fold.zip.002")]).is_err()
+        );
+        // Old naming resolves fold variants the same way.
+        fs::write(dir.join("oldset.rar"), b"one").unwrap();
+        fs::write(dir.join("OLDSET.R00"), b"two").unwrap();
+        let (_, parts) = old_volume_parts(&dir.join("oldset.rar")).unwrap();
+        assert_eq!(
+            parts,
+            [dir.join("oldset.rar"), dir.join("OLDSET.R00")]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -63702,10 +63905,24 @@ mod tests {
             // shadow an entry in the favorites reader.
             "level = 2\n[favorites]\nfav99999999999999999999999=/tmp\n",
             "level = 2\n[favorites]\nfav01=/tmp\nfav1=/var\n",
+            // A section no consumer reads would drop
+            // silently while import reports success.
+            "level = 2\n[extra]\ntheme=dark\n[notes]\nhello=world\n",
         ] {
             fs::write(&import, text).unwrap();
             assert!(read_settings_import(&import).is_err(), "{text:?}");
         }
+        // Case-variant favorite keys import like the
+        // section and extra keys around them, and the
+        // [RustRAR] core spelling stays a core section.
+        fs::write(
+            &import,
+            "[RustRAR]\nlevel = 3\n[FAVORITES]\nFAV0=/tmp\n",
+        )
+        .unwrap();
+        let (settings, bundle) = read_settings_import(&import).unwrap();
+        assert_eq!(settings.level, 3);
+        assert_eq!(bundle.unwrap()["favorites"]["FAV0"], "/tmp");
         fs::write(&import, vec![b'x'; 16 * 1024 * 1024 + 1]).unwrap();
         assert!(read_settings_import(&import).is_err());
         // The writer refuses an oversized existing file
@@ -63714,6 +63931,28 @@ mod tests {
         let before = fs::read(&import).unwrap();
         assert!(save_settings_to(&Settings::default(), &import).is_err());
         assert_eq!(fs::read(&import).unwrap(), before);
+        // Capped reads judge the opened file: a FIFO (or a
+        // link to one) refuses instead of blocking the
+        // open, while a link to a regular file reads.
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("fifo");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .is_ok_and(|s| s.success());
+            if made {
+                assert!(read_capped_path(&fifo, 1024).is_err());
+                let fifo_link = dir.join("fifo-link");
+                std::os::unix::fs::symlink(&fifo, &fifo_link).unwrap();
+                assert!(read_capped_path(&fifo_link, 1024).is_err());
+            }
+            let real = dir.join("real.txt");
+            fs::write(&real, b"data").unwrap();
+            let real_link = dir.join("real-link");
+            std::os::unix::fs::symlink(&real, &real_link).unwrap();
+            assert_eq!(read_capped_path(&real_link, 1024).unwrap(), b"data");
+        }
 
         // A 7z password alone leaves names visible; only
         // -hp hides them. The writer default (header

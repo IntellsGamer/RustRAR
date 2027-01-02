@@ -296,6 +296,24 @@ pub fn bundle_sections(
     }
 }
 
+/// The favorites slot a bundle key names, when it names
+/// one. Section names and extra keys fold ASCII case, so
+/// the fav prefix folds too: FAV0 in a [FAVORITES] section
+/// is slot 0, not an unrepresentable key. Digits only: a
+/// signed spelling (fav+1) parses as a number but is not
+/// a slot this writer produces, and accepting it would
+/// invent a favorite.
+pub fn favorite_slot(key: &str) -> Option<usize> {
+    let digits = key.get(3..)?;
+    if !key[..3].eq_ignore_ascii_case("fav")
+        || digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    digits.parse::<usize>().ok()
+}
+
 /// Favorites from a bundle section, in list order. Keys are
 /// fav<index>; sorting them as text scrambles the list
 /// past nine entries (fav10 before fav2), so the numeric
@@ -307,16 +325,7 @@ pub fn bundle_favorites(section: &BTreeMap<String, String>) -> Vec<String> {
     // wins, so the list never gains a duplicate entry.
     let mut by_index: BTreeMap<usize, (bool, &String)> = BTreeMap::new();
     for (k, v) in section {
-        // Digits only: a signed spelling (fav+1) parses as
-        // a number but is not a slot this writer produces,
-        // and accepting it would invent a favorite.
-        let Some(index) = k.strip_prefix("fav").and_then(|n| {
-            if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
-                n.parse::<usize>().ok()
-            } else {
-                None
-            }
-        }) else {
+        let Some(index) = favorite_slot(k) else {
             continue;
         };
         let canonical = *k == format!("fav{index}");
@@ -749,6 +758,23 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(bundle_favorites(&favs), vec!["real"]);
+        // The fav prefix folds case like section names and
+        // extra keys; the canonical spelling still wins a
+        // shared slot.
+        let favs: BTreeMap<String, String> = [
+            ("FAV0".into(), "upper".into()),
+            ("Fav1".into(), "mixed".into()),
+            ("FAV2".into(), "shadowed".into()),
+            ("fav2".into(), "canonical".into()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            bundle_favorites(&favs),
+            vec!["upper", "mixed", "canonical"]
+        );
+        assert_eq!(favorite_slot("FAV12"), Some(12));
+        assert_eq!(favorite_slot("fav+1"), None);
         let extra: BTreeMap<String, String> =
             [("Theme".into(), "dark".into())].into_iter().collect();
         assert_eq!(bundle_extra(&extra)["theme"], "dark");

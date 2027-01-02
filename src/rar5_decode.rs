@@ -1221,6 +1221,10 @@ pub struct Archive {
     /// scan every salt seen so far. Reuse is recent (one salt
     /// per chain or volume), so the oldest entries go first.
     key_cache: Vec<([u8; 16], u8, Keys)>,
+    /// Fresh-derivation iterations charged by this archive
+    /// pass, capped in `keys_for` beside the operation-wide
+    /// total.
+    kdf_work: u64,
     /// Service-block bytes materialized so far (comments).
     /// Each block is capped on its own; the running total is
     /// capped too, so repeated comment blocks cannot turn a
@@ -1295,6 +1299,7 @@ impl Archive {
             password,
             header_key: None,
             key_cache: Vec::new(),
+            kdf_work: 0,
             service_bytes: 0,
         })
     }
@@ -1315,10 +1320,28 @@ impl Archive {
             return Ok(keys.clone());
         }
         let password = self.password.as_deref().ok_or_else(password_required)?;
-        // Charged to the operation-wide aggregate budget,
-        // not a per-archive one: reopening the archive per
-        // entry or per volume must not reset the allowance
-        // a forged fresh-salt-per-header archive can spend.
+        // Aggregate budgets, per archive pass and across
+        // the whole operation: 2^26 iterations is thousands
+        // of derivations at the encoder's count (15) or a
+        // few at the forged maximum (24). Past it the
+        // archive is demanding hashing work out of
+        // proportion to any real archive, so refuse instead
+        // of hanging. Reopening the archive per entry or
+        // per volume, parallel workers and retries charge
+        // the same operation total (inside
+        // `rar5_keys_charged`) and cannot restart it. An
+        // already-cached derivation costs no work, so it
+        // charges neither budget again.
+        if !crate::rar5_kdf_cached(password, salt, kdf) {
+            let work = 1u64 << kdf;
+            self.kdf_work = self
+                .kdf_work
+                .checked_add(work)
+                .filter(|total| *total <= 1 << 26)
+                .ok_or_else(|| {
+                    corrupt("encryption key derivation work limit exceeded")
+                })?;
+        }
         let (key, hash_key, check) =
             crate::rar5_keys_charged(password, salt, kdf).ok_or_else(|| {
                 corrupt("encryption key derivation work limit exceeded")
@@ -1606,16 +1629,42 @@ impl Archive {
             return Err(corrupt("too many volumes"));
         }
         let candidates = volume_candidates(&self.first_path, n, self.old_naming);
-        let mut chosen = None;
-        for (path, old) in &candidates {
-            if path.is_file() {
-                chosen = Some((path.clone(), *old));
-                break;
+        // Fold-aware resolution, matching the set scans:
+        // a part under a fold-equivalent spelling is this
+        // volume, and duplicate spellings refuse as
+        // ambiguous instead of picking the first.
+        let paths: Vec<PathBuf> =
+            candidates.iter().map(|(path, _)| path.clone()).collect();
+        let resolved = match crate::resolve_volume_candidate(&paths) {
+            Ok(resolved) => resolved,
+            Err(ambiguous) => {
+                return Err(bad(format!(
+                    "ambiguous volume {n}: {} files match ({}) (bad archive)",
+                    ambiguous.len(),
+                    ambiguous
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
             }
-        }
-        let Some((path, old)) = chosen else {
+        };
+        let Some(path) = resolved else {
             return Err(self.missing_volume(n, &candidates));
         };
+        let old = candidates
+            .iter()
+            .find(|(candidate, _)| {
+                crate::volume_fold_key(
+                    &candidate
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy(),
+                ) == crate::volume_fold_key(
+                    &path.file_name().unwrap_or_default().to_string_lossy(),
+                )
+            })
+            .is_some_and(|(_, old)| *old);
         let mut file = File::open(&path).map_err(|e| {
             bad(format!(
                 "missing volume {}: cannot open volume {n} ({e}) (bad archive)",
@@ -4160,6 +4209,60 @@ mod enc_tests {
         crate::reset_rar5_kdf_budget();
         // A forged count refuses before any derivation.
         assert!(ar.keys_for(&[8u8; 16], 25).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kdf_budget_aggregates_across_reopens_in_one_operation() {
+        let dir = temp_dir("kdf-operation");
+        let data = compressible(100);
+        let archive =
+            build_encrypted(&dir, &[("a.bin", &data, &data, 0, false)], true);
+        {
+            let _operation = crate::KdfOperationGuard::begin();
+            // Spend all but 1024 units of the operation
+            // budget, as earlier archives or workers in the
+            // same operation would have.
+            assert!(crate::charge_kdf_operation(
+                crate::KDF_OPERATION_LIMIT - 1024
+            ));
+            let mut ar = Archive::open_with_password(
+                &archive,
+                Some(PW.to_string()),
+            )
+            .unwrap();
+            // A fresh reader does not restart the budget:
+            // a derivation past the remaining total refuses
+            // even though this archive pass spent nothing.
+            assert!(ar.keys_for(&[1u8; 16], 11).is_err());
+            assert!(ar.keys_for(&[1u8; 16], 10).is_ok());
+            // The budget is now spent; another reopen still
+            // refuses a fresh salt.
+            let mut ar2 = Archive::open_with_password(
+                &archive,
+                Some(PW.to_string()),
+            )
+            .unwrap();
+            assert!(ar2.keys_for(&[2u8; 16], 0).is_err());
+            // A worker thread charges the same total.
+            let worker_archive = archive.clone();
+            let worker = std::thread::spawn(move || {
+                let mut ar = Archive::open_with_password(
+                    &worker_archive,
+                    Some(PW.to_string()),
+                )
+                .unwrap();
+                ar.keys_for(&[3u8; 16], 0).is_err()
+            });
+            assert!(worker.join().unwrap());
+        }
+        // A new operation starts with a fresh budget.
+        let _operation = crate::KdfOperationGuard::begin();
+        let mut ar =
+            Archive::open_with_password(&archive, Some(PW.to_string()))
+                .unwrap();
+        assert!(ar.keys_for(&[2u8; 16], 0).is_ok());
+        drop(_operation);
         let _ = fs::remove_dir_all(&dir);
     }
 

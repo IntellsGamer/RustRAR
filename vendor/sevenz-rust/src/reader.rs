@@ -195,7 +195,11 @@ impl Archive {
         // reopens an archive per entry, or validates many
         // candidate archives in sequence, would otherwise
         // get a fresh budget for every open and the total
-        // derivation work would be unbounded.
+        // derivation work would be unbounded. Cached keys
+        // from a previous archive are dropped, so they are
+        // not retained across archives.
+        #[cfg(feature = "aes256")]
+        crate::clear_kdf_cache();
         let mut signature = [0; 6];
         reader.read_exact(&mut signature).map_err(Error::io)?;
         if signature != SEVEN_Z_SIGNATURE {

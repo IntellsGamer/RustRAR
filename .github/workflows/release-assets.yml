@@ -9,6 +9,12 @@ on:
 permissions:
   contents: write
   actions: read
+# One upload per tag at a time: two dispatches racing the
+# digest check could each pass it against the pre-upload
+# state and then clobber each other's assets.
+concurrency:
+  group: release-assets-${{ inputs.tag }}
+  cancel-in-progress: false
 jobs:
   upload:
     runs-on: ubuntu-latest
@@ -80,9 +86,16 @@ jobs:
           fi
           cargo_toml=$(gh api -H "Accept: application/vnd.github.raw" \
             "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$sha")
-          built=$(printf '%s\n' "$cargo_toml" \
-            | sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' \
-            | head -n 1)
+          # The package version, from the [package] section
+          # only: a dependency or workspace version line
+          # elsewhere in the file is not the built version
+          # and must not satisfy (or break) the binding.
+          built=$(printf '%s\n' "$cargo_toml" | awk '
+            /^\[package\]/ { in_package = 1; next }
+            /^\[/ { in_package = 0 }
+            in_package && /^version = "[0-9][0-9.]*"$/ {
+              gsub(/version = "|"/, ""); print; exit
+            }')
           if [ -z "$built" ] || [ "$built" != "$ver" ]; then
             echo "tag $TAG does not match the version the source run built ($built)" >&2
             exit 1
@@ -117,6 +130,35 @@ jobs:
             exit 1
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      # The artifact itself must be the run's one
+      # RustRAR-windows artifact, unexpired, produced by
+      # the verified commit: a same-named artifact from
+      # another run or commit must not be the one the
+      # download resolves.
+      - name: Verify artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          SHA: ${{ steps.verify.outputs.sha }}
+        run: |
+          case "$RUN_ID" in
+            ''|*[!0-9]*) echo "run_id is not a number: $RUN_ID" >&2; exit 1 ;;
+          esac
+          matches=$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
+            --jq '[.artifacts[] | select(.name == "RustRAR-windows")] | length')
+          if [ "$matches" != "1" ]; then
+            echo "want exactly one RustRAR-windows artifact, got $matches" >&2
+            exit 1
+          fi
+          state=$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.name == "RustRAR-windows")
+              | (.expired | tostring) + " " + .workflow_run.head_sha')
+          if [ "$state" != "false $SHA" ]; then
+            echo "artifact is expired or from another commit: $state" >&2
+            exit 1
+          fi
       # Only the build workflow's own artifact: downloading
       # every artifact in the run would let another job's
       # output compete for the asset names checked below.
@@ -175,16 +217,59 @@ jobs:
             504b0304|504b0506) ;;
             *) echo "portable asset is not a ZIP archive" >&2; exit 1 ;;
           esac
+          # The assets' contents are bound to the version
+          # too, not only their container shapes: the
+          # Portable carries exactly the shipped file set
+          # with this version's README, and the Setup
+          # carries this version in its version resource.
+          # An older build's assets renamed to a newer
+          # version fail here even if every outer check
+          # passed.
+          VER="$ver" SETUP="$setup" PORTABLE="$portable" python3 - <<'PY'
+          import os, sys, zipfile
+          ver = os.environ["VER"]
+          expected = {
+              "rustrar.exe", "rustrar-sfx.exe", "RustRARExt.dll",
+              "RustRARExt32.dll", "README.md", "LICENSE",
+              "rarnew.dat", "zipnew.dat",
+          }
+          with zipfile.ZipFile(os.environ["PORTABLE"]) as z:
+              names = z.namelist()
+              if sorted(names) != sorted(expected):
+                  sys.exit(f"portable contents are {sorted(names)}, want {sorted(expected)}")
+              readme = z.read("README.md").decode("utf-8", "replace")
+              if f"Version {ver}." not in readme:
+                  sys.exit("portable README is not this version")
+              exe = z.read("rustrar.exe")
+              if exe[:2] != b"MZ":
+                  sys.exit("portable rustrar.exe is not a PE executable")
+          setup = open(os.environ["SETUP"], "rb").read()
+          if f"{ver}.0".encode("utf-16-le") not in setup:
+              sys.exit("setup version resource is not this version")
+          PY
           cp "$setup" "RustRAR-$ver-Setup.exe"
           cp "$portable" "RustRAR-$ver-Portable.zip"
           # Re-running must not silently replace published
           # assets with different bytes: an existing asset
           # of the same name may only be overwritten by
           # identical content, proven by digest.
+          # The release the upload targets must be the
+          # release for this tag, judged by its own tag
+          # name rather than the lookup that found it.
+          release_tag=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --json tagName --jq '.tagName')
+          if [ "$release_tag" != "$TAG" ]; then
+            echo "release tag is $release_tag, not $TAG" >&2
+            exit 1
+          fi
           for asset in "RustRAR-$ver-Setup.exe" "RustRAR-$ver-Portable.zip"; do
             existing=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
               --json assets \
               --jq ".assets[] | select(.name == \"$asset\") | .name + \" \" + (.digest // \"\")")
+            if [ "$(printf '%s' "$existing" | grep -c .)" -gt 1 ]; then
+              echo "release already carries duplicate $asset assets" >&2
+              exit 1
+            fi
             if [ -n "$existing" ]; then
               local_digest="sha256:$(sha256sum "$asset" | cut -d' ' -f1)"
               if [ "${existing##* }" != "$local_digest" ]; then

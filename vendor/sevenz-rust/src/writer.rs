@@ -91,7 +91,10 @@ impl<W: Write + Seek> SevenZWriter<W> {
         // Writing does not reset the derivation budget:
         // it is an operation-scoped bound on untrusted
         // input (see `reset_kdf_budget`), and write-side
-        // derivations are not charged to it.
+        // derivations are not charged to it. Cached keys
+        // from a previous archive are dropped.
+        #[cfg(feature = "aes256")]
+        crate::clear_kdf_cache();
         writer
             .seek(std::io::SeekFrom::Start(
                 crate::archive::SIGNATURE_HEADER_SIZE,

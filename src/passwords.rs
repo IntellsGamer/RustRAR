@@ -139,7 +139,48 @@ pub fn vault_path() -> PathBuf {
 }
 
 pub fn vault_exists() -> bool {
-    vault_path().is_file()
+    resolved_vault_path().is_file()
+}
+
+/// Canonical spelling of the vault path, for the lock
+/// and the existence check: a relative spelling or a
+/// case variant of the same file must lock the same
+/// lock file as every other spelling, or overlapping
+/// updates under different spellings would race. A link
+/// at the vault name itself is refused by load, store
+/// and the lock before any of them follow it; resolving
+/// here only keeps the existence check honest about a
+/// linked vault being present but unusable.
+fn resolved_vault_path() -> PathBuf {
+    let mut path = vault_path();
+    for _ in 0..8 {
+        let is_link = fs::symlink_metadata(&path)
+            .is_ok_and(|m| m.file_type().is_symlink());
+        if !is_link {
+            break;
+        }
+        let Ok(target) = fs::read_link(&path) else {
+            break;
+        };
+        path = if target.is_absolute() {
+            target
+        } else {
+            path.parent()
+                .map(|parent| parent.join(&target))
+                .unwrap_or(target)
+        };
+    }
+    if let Ok(canonical) = fs::canonicalize(&path) {
+        return canonical;
+    }
+    // Not created yet: canonicalize the parent so relative
+    // and case-variant spellings still agree on the lock.
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(parent) = fs::canonicalize(parent) {
+            return parent.join(name);
+        }
+    }
+    path
 }
 
 /// Serializes vault updates. An update is load, modify,
@@ -201,7 +242,8 @@ fn vault_lock() -> io::Result<VaultLock> {
     let process = VAULT_UPDATE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let path = vault_path();
+    refuse_vault_link(&vault_path())?;
+    let path = resolved_vault_path();
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -943,6 +985,38 @@ mod tests {
                 .mode()
                 & 0o777;
             assert_eq!(mode, 0o600);
+        }
+        // A switch-shaped extra operand is an operand, not
+        // a switch to swallow: the delete refuses on arity
+        // and the entry survives.
+        let args: Vec<String> = ["passwords", "delete", "entry0", "-o+"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(crate::run(&args).is_err());
+        assert_eq!(vault_get("master", "entry0").unwrap(), "saved");
+        // A symlinked vault path refuses instead of
+        // following the link to its target, whichever
+        // spelling names it, and the target is untouched.
+        #[cfg(unix)]
+        {
+            let link_dir = dir.join("linkdir");
+            fs::create_dir_all(&link_dir).unwrap();
+            let link = link_dir.join("passwords.vault");
+            std::os::unix::fs::symlink(&vault, &link).unwrap();
+            let before = fs::read(&vault).unwrap();
+            std::env::set_var("RUSTAR_VAULT", &link);
+            assert!(vault_list("master").is_err());
+            assert!(vault_add("master", "linked", "pw").is_err());
+            assert!(
+                fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "vault symlink was replaced by a regular file"
+            );
+            std::env::set_var("RUSTAR_VAULT", &vault);
+            assert_eq!(fs::read(&vault).unwrap(), before);
         }
         std::env::remove_var("RUSTAR_VAULT");
         let _ = fs::remove_dir_all(&dir);

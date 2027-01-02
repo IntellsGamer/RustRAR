@@ -1788,6 +1788,12 @@ impl App {
             .name("rustrar-job".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // One job is one operation for the
+                    // aggregate derivation budget. The guard
+                    // lives on this worker thread so the
+                    // thread-scoped 7z budget resets here.
+                    let _kdf_operation =
+                        crate::KdfOperationGuard::begin();
                     with_env(&snapshot, work)
                 }))
                 .unwrap_or_else(|_| Err("operation panicked".to_string()));

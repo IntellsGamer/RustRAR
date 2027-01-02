@@ -9587,7 +9587,14 @@ fn run_dialog_inner(
                     }
                     let _ = OleInitialize(None);
                     let result = std::panic::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| work(&cancel)),
+                        std::panic::AssertUnwindSafe(|| {
+                            // One worker run is one operation
+                            // for the aggregate derivation
+                            // budget, reset on this thread.
+                            let _kdf_operation =
+                                crate::KdfOperationGuard::begin();
+                            work(&cancel)
+                        }),
                     )
                     .unwrap_or_else(|_| Err("operation panicked".to_string()));
                     let cancelled =

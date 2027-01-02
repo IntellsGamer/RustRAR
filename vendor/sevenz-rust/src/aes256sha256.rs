@@ -161,15 +161,30 @@ pub fn reset_kdf_budget() {
     KDF_STATE.with(|state| {
         let mut state = state.borrow_mut();
         state.work = 0;
-        for (_, _, key, _) in state.cache.iter_mut() {
-            for byte in key.iter_mut() {
-                // SAFETY: volatile writes keep the wipe from
-                // being optimized away; the buffer is valid.
-                unsafe { std::ptr::write_volatile(byte, 0) };
-            }
-        }
-        state.cache.clear();
+        wipe_kdf_cache(&mut state);
     });
+}
+
+/// Drop cached keys without resetting the work total.
+/// Opening or writing an archive calls this so derived
+/// keys are not retained across archives, while the
+/// aggregate work budget keeps counting across the
+/// whole operation.
+pub(crate) fn clear_kdf_cache() {
+    KDF_STATE.with(|state| {
+        wipe_kdf_cache(&mut state.borrow_mut());
+    });
+}
+
+fn wipe_kdf_cache(state: &mut KdfState) {
+    for (_, _, key, _) in state.cache.iter_mut() {
+        for byte in key.iter_mut() {
+            // SAFETY: volatile writes keep the wipe from
+            // being optimized away; the buffer is valid.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+    }
+    state.cache.clear();
 }
 
 #[cfg(test)]
@@ -593,6 +608,12 @@ mod tests {
             first
         );
         assert!(get_aes_key(&[8 | 0x40, 0x10, 3, 2], b"password").is_err());
+        // Opening another archive drops cached keys but
+        // must not restart the work count: the same coder
+        // now re-derives and is charged, so it refuses
+        // while the operation budget is spent.
+        clear_kdf_cache();
+        assert!(get_aes_key(&[8 | 0x40, 0x10, 1, 2], b"password").is_err());
         // Only an explicit operation-boundary reset
         // restores the budget; opening another archive
         // does not (the reader no longer resets it).
