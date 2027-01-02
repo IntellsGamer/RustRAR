@@ -12582,12 +12582,20 @@ impl RecoveryInfo {
 
 
 // ---- authenticity trailer: HMAC-SHA256 over the original archive ----
-// Layout: magic(16) | orig_len u64 LE | hmac(32) = 56 bytes appended.
+// Layout: magic(16) | orig_len u64 LE | salt(16) | hmac(32) = 72
+// bytes appended. The salt is random per signature, so the key
+// derivation cannot be precomputed once for a password and reused
+// against every archive signed with it. The earlier 56-byte form
+// (magic | orig_len | hmac, unsalted) is still recognized and
+// verified, and re-signing replaces it with the salted form.
 // ZIP readers here treat orig_len as the archive end (like the recovery
 // trailer), so a signed ZIP still opens normally in RustRAR.
 
 const SIGN_MAGIC: &[u8; 16] = b"RUSTAR-SIGN-001!";
 const SIGN_FOOTER: usize = 56;
+const SIGN_MAGIC_V2: &[u8; 16] = b"RUSTAR-SIGN-002!";
+const SIGN_FOOTER_V2: usize = 72;
+const SIGN_SALT_LEN: usize = 16;
 
 /// Effective ZIP length with any RustRAR trailers (recovery, signature)
 /// stripped. Trailers may stack: sign after protect, etc. This is
@@ -19431,7 +19439,7 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     let result = if is_rar {
         create_rar5(archive, &entries)
     } else if is_7z {
-        create_7z(archive, &entries)
+        create_7z(archive, &entries, false)
     } else if tar_name {
         create_tar(archive, &entries, &name.to_lowercase())
     } else {
@@ -21722,11 +21730,21 @@ fn create_zip_entries(archive: &Path, entries: &[CollectEntry]) -> io::Result<()
     Ok(())
 }
 
-fn create_7z(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
+fn create_7z(
+    archive: &Path,
+    entries: &[CollectEntry],
+    preserve_header_encryption: bool,
+) -> io::Result<()> {
+    // Header encryption is in force when it was asked for
+    // (-hp) or when the archive being updated already
+    // encrypts its headers: an update that carries entries
+    // over must not downgrade them to readable names just
+    // because the update was given -p instead of -hp.
+    let encrypt_names = header_encrypt() || preserve_header_encryption;
     // Header encryption without a password would silently
     // produce a plain archive under an -hp request; refuse
     // before the output is touched, whichever caller asked.
-    if header_encrypt() && password().is_none() {
+    if encrypt_names && password().is_none() {
         return Err(bad(
             "-hp needs a password: use -hp<password> or set RUSTAR_PASSWORD",
         ));
@@ -21745,13 +21763,14 @@ fn create_7z(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
     // writer then truncates this regular placeholder file.
     drop(prepare_output_file(archive)?);
     let mut writer = sevenz_rust::SevenZWriter::create(archive).map_err(io::Error::other)?;
-    // Header encryption only when it was asked for (-hp,
-    // RUSTAR_HP=1), as for RAR: a password alone encrypts
+    // Header encryption when it was asked for (-hp,
+    // RUSTAR_HP=1) or preserved from the archive being
+    // updated, as for RAR: a password alone encrypts
     // the data and leaves names visible. The choice is
     // always set explicitly, with or without a password,
     // so no writer default can hide names no caller
     // asked to hide or leak names a caller asked to hide.
-    let encrypt_header = password().is_some() && header_encrypt();
+    let encrypt_header = password().is_some() && encrypt_names;
     if let Some(pw) = password() {
         writer.set_content_methods(vec![
             sevenz_rust::AesEncoderOptions::new(sevenz_rust::Password::from(pw.as_str())).into(),
@@ -21874,7 +21893,7 @@ fn create_7z(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
     }
     check_cancel()?;
     writer.finish().map_err(io::Error::other)?;
-    if header_encrypt() {
+    if encrypt_names {
         // The writer writes the encoded header under
         // header encryption unconditionally; verify anyway
         // and refuse rather than ship a false -hp
@@ -27437,17 +27456,37 @@ fn sign_orig_len_at(path: &Path, len: u64) -> Option<u64> {
     sign_orig_len_in(&mut f, len)
 }
 
+/// Signature footer claim ending at `len`, either form:
+/// (recorded original length, footer size). The salted
+/// form is checked first; its recorded length field sits
+/// where the unsalted magic would be read from, so the
+/// two forms cannot be confused. Geometry (whether the
+/// recorded length lands on `len`, whole-file or
+/// payload-relative) is the caller's check.
+pub(crate) fn sign_footer_claim(file: &mut File, len: u64) -> Option<(u64, u64)> {
+    for (magic, size) in [
+        (SIGN_MAGIC_V2, SIGN_FOOTER_V2),
+        (SIGN_MAGIC, SIGN_FOOTER),
+    ] {
+        if len < size as u64 {
+            continue;
+        }
+        let mut footer = [0u8; SIGN_FOOTER_V2];
+        if read_exact_at(file, len - size as u64, &mut footer[..size]).is_err() {
+            continue;
+        }
+        if &footer[..16] == magic {
+            let orig_len =
+                u64::from_le_bytes(footer[16..24].try_into().ok()?);
+            return Some((orig_len, size as u64));
+        }
+    }
+    None
+}
+
 fn sign_orig_len_in(file: &mut File, len: u64) -> Option<u64> {
-    if len < SIGN_FOOTER as u64 {
-        return None;
-    }
-    let mut footer = [0u8; SIGN_FOOTER];
-    read_exact_at(file, len - SIGN_FOOTER as u64, &mut footer).ok()?;
-    if &footer[..16] != SIGN_MAGIC {
-        return None;
-    }
-    let orig_len = u64::from_le_bytes(footer[16..24].try_into().ok()?);
-    if orig_len == 0 || orig_len.checked_add(SIGN_FOOTER as u64) != Some(len) {
+    let (orig_len, size) = sign_footer_claim(file, len)?;
+    if orig_len == 0 || orig_len.checked_add(size) != Some(len) {
         return None;
     }
     Some(orig_len)
@@ -27655,16 +27694,10 @@ fn sfx_payload_trailer_layers(path: &Path) -> Option<(u64, Vec<TrailerLayer>)> {
             }
         }
     }
-    if file_len >= SIGN_FOOTER as u64 {
-        let mut sign_footer = [0u8; SIGN_FOOTER];
-        if read_exact_at(&mut file, file_len - SIGN_FOOTER as u64, &mut sign_footer).is_ok()
-            && &sign_footer[..16] == SIGN_MAGIC
-        {
-            let orig = u64::from_le_bytes(sign_footer[16..24].try_into().unwrap());
-            if let Some(total) = orig.checked_add(SIGN_FOOTER as u64) {
-                if orig > 0 && total < file_len {
-                    push_candidate(file_len - total);
-                }
+    if let Some((orig, size)) = sign_footer_claim(&mut file, file_len) {
+        if let Some(total) = orig.checked_add(size) {
+            if orig > 0 && total < file_len {
+                push_candidate(file_len - total);
             }
         }
     }
@@ -27698,15 +27731,10 @@ fn sfx_payload_trailer_layers(path: &Path) -> Option<(u64, Vec<TrailerLayer>)> {
                     }
                 }
             }
-            let mut sign_footer = [0u8; SIGN_FOOTER];
-            if read_exact_at(file, len - SIGN_FOOTER as u64, &mut sign_footer).is_err() {
-                break;
-            }
-            if &sign_footer[..16] == SIGN_MAGIC {
-                let orig = u64::from_le_bytes(sign_footer[16..24].try_into().unwrap());
+            if let Some((orig, size)) = sign_footer_claim(file, len) {
                 if orig > 0
                     && orig
-                        .checked_add(SIGN_FOOTER as u64)
+                        .checked_add(size)
                         .and_then(|n| n.checked_add(offset))
                         == Some(len)
                 {
@@ -27800,21 +27828,11 @@ fn damaged_trailer_footer(path: &Path) -> bool {
             }
         }
     }
-    if len >= SIGN_FOOTER as u64 {
-        let mut footer = [0u8; SIGN_FOOTER];
-        if read_exact_at(&mut file, len - SIGN_FOOTER as u64, &mut footer)
-            .is_ok()
-            && &footer[..16] == SIGN_MAGIC
-        {
-            let orig =
-                u64::from_le_bytes(footer[16..24].try_into().unwrap());
-            let relative = orig > 0
-                && orig
-                    .checked_add(SIGN_FOOTER as u64)
-                    .is_some_and(payload_relative);
-            if !relative {
-                return true;
-            }
+    if let Some((orig, size)) = sign_footer_claim(&mut file, len) {
+        let relative = orig > 0
+            && orig.checked_add(size).is_some_and(payload_relative);
+        if !relative {
+            return true;
         }
     }
     false
@@ -37963,11 +37981,63 @@ pub fn cat_entry(path: &Path, entry_name: &str) -> io::Result<()> {
 
 // ---- authenticity: sign / verify (HMAC-SHA256 trailer) ----
 
+/// Key derivation for the unsalted trailer form, kept
+/// only so signatures written in that form still
+/// verify. New signatures use the salted form below:
+/// an unsalted derivation is identical for every
+/// archive signed with the same password, so one
+/// precomputation serves against all of them.
 fn derive_sign_key(password: &str) -> [u8; 32] {
     // Iterated SHA-256 KDF (100k rounds) with domain separation.
     let mut key = sha256_bytes(format!("rustrar-sign-v1\0{password}").as_bytes());
     for _ in 0..100_000 {
         key = sha256_bytes(&key);
+    }
+    key
+}
+
+/// PBKDF2-HMAC-SHA256 iterations for the salted form.
+const SIGN_KDF_ITERATIONS: u32 = 600_000;
+
+/// Salted key derivation for new signatures:
+/// PBKDF2-HMAC-SHA256 over the password with a random
+/// per-signature salt, domain-separated from other
+/// uses of the same password.
+fn hmac_sha256_bytes(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&sha256_bytes(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= block[i];
+        opad[i] ^= block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    inner.update(message);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&inner_hash);
+    outer.finalize()
+}
+
+fn derive_sign_key_salted(password: &str, salt: &[u8; SIGN_SALT_LEN]) -> [u8; 32] {
+    let mut first = Vec::with_capacity(16 + SIGN_SALT_LEN + 4);
+    first.extend_from_slice(b"rustrar-sign-v2\0");
+    first.extend_from_slice(salt);
+    first.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256_bytes(password.as_bytes(), &first);
+    let mut key = u;
+    for _ in 1..SIGN_KDF_ITERATIONS {
+        u = hmac_sha256_bytes(password.as_bytes(), &u);
+        for i in 0..32 {
+            key[i] ^= u[i];
+        }
     }
     key
 }
@@ -38045,13 +38115,21 @@ pub fn sign_archive(path: &Path) -> io::Result<()> {
     if orig_len < file_len {
         eprintln!("warning: existing signature replaced");
     }
-    let mac = hmac_sha256_file(&derive_sign_key(&pw), path, orig_len)?;
+    // A fresh random salt per signature: the derived key
+    // differs even when the same password signs the same
+    // archive twice, so no derivation can be precomputed
+    // once and reused across signatures.
+    let mut salt = [0u8; SIGN_SALT_LEN];
+    getrandom::fill(&mut salt).map_err(io::Error::other)?;
+    let mac =
+        hmac_sha256_file(&derive_sign_key_salted(&pw, &salt), path, orig_len)?;
     let (tmp, tmp_file) = sibling_temp_file(path)?;
     let result = (|| -> io::Result<()> {
         let mut out = io::BufWriter::new(tmp_file);
         copy_file_prefix(path, orig_len, &mut out)?;
-        out.write_all(SIGN_MAGIC)?;
+        out.write_all(SIGN_MAGIC_V2)?;
         out.write_all(&orig_len.to_le_bytes())?;
+        out.write_all(&salt)?;
         out.write_all(&mac)?;
         out.flush()
     })();
@@ -38063,22 +38141,34 @@ pub fn sign_archive(path: &Path) -> io::Result<()> {
     println!(
         "signed {} (HMAC-SHA256 trailer, {} bytes total)",
         path.display(),
-        orig_len + SIGN_FOOTER as u64
+        orig_len + SIGN_FOOTER_V2 as u64
     );
     Ok(())
 }
 
 /// Outermost signature layer in the trailer stack, however
-/// deep: (covered length, stored MAC, layer index). The
-/// shared uncapped walk keeps this in agreement with the
+/// deep: (covered length, salt when the salted form is
+/// used, stored MAC, layer index). The shared uncapped
+/// walk keeps this in agreement with the
 /// effective-length readers.
-fn sign_layer(path: &Path) -> io::Result<Option<(u64, [u8; 32], usize)>> {
+fn sign_layer(
+    path: &Path,
+) -> io::Result<Option<(u64, Option<[u8; SIGN_SALT_LEN]>, [u8; 32], usize)>> {
     for (index, layer) in trailer_layers(path).iter().enumerate() {
         if let TrailerLayer::Sign(orig) = layer {
-            let mut mac = [0u8; 32];
             let mut f = File::open(path)?;
-            read_exact_at(&mut f, orig + 24, &mut mac)?;
-            return Ok(Some((*orig, mac, index)));
+            let mut magic = [0u8; 16];
+            read_exact_at(&mut f, *orig, &mut magic)?;
+            let (salt, mac_at) = if &magic == SIGN_MAGIC_V2 {
+                let mut salt = [0u8; SIGN_SALT_LEN];
+                read_exact_at(&mut f, orig + 24, &mut salt)?;
+                (Some(salt), orig + 24 + SIGN_SALT_LEN as u64)
+            } else {
+                (None, orig + 24)
+            };
+            let mut mac = [0u8; 32];
+            read_exact_at(&mut f, mac_at, &mut mac)?;
+            return Ok(Some((*orig, salt, mac, index)));
         }
     }
     Ok(None)
@@ -38087,9 +38177,13 @@ fn sign_layer(path: &Path) -> io::Result<Option<(u64, [u8; 32], usize)>> {
 /// Verify the outermost signature against `pw`; returns the
 /// covered length and layer index.
 fn check_signature(path: &Path, pw: &str) -> io::Result<(u64, usize)> {
-    let (orig_len, expected, index) = sign_layer(path)?
+    let (orig_len, salt, expected, index) = sign_layer(path)?
         .ok_or_else(|| bad("no RustRAR signature trailer found (not signed, or truncated)"))?;
-    let actual = hmac_sha256_file(&derive_sign_key(pw), path, orig_len)?;
+    let key = match &salt {
+        Some(salt) => derive_sign_key_salted(pw, salt),
+        None => derive_sign_key(pw),
+    };
+    let actual = hmac_sha256_file(&key, path, orig_len)?;
     // constant-time compare
     let mut diff = 0u8;
     for i in 0..32 {
@@ -39994,6 +40088,25 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
     if is_rar && password().is_some() {
         return Err(bad("updating a RAR archive with a password would drop encryption; refused"));
     }
+    // Header encryption is part of what the existing
+    // archive is, not a switch the update must repeat:
+    // rebuilding a header-encrypted 7z under -p alone
+    // would write every carried-over entry name in plain
+    // form. Preserve it in the rebuild. A wrong or
+    // missing password fails the listing below before
+    // anything is rebuilt, so an archive whose headers
+    // cannot be opened is never downgraded either.
+    let preserve_header_encryption = is_7z
+        && password().is_some()
+        && !header_encrypt()
+        && sevenz_open(archive)
+            .is_ok_and(|reader| reader.archive().header_encrypted);
+    if preserve_header_encryption {
+        eprintln!(
+            "warning: header encryption is preserved in {} (entry names stay encrypted)",
+            archive.display()
+        );
+    }
     let existing = list_entry_infos(archive)?;
     let collected = collect_entries(archive, inputs)?;
     // Plain `a`/`m` always replaces; `u`/`f` are mtime-gated.
@@ -40227,7 +40340,7 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
         let built = if is_rar {
             create_rar5(&tmp_archive, &merged)
         } else if is_7z {
-            create_7z(&tmp_archive, &merged)
+            create_7z(&tmp_archive, &merged, preserve_header_encryption)
         } else {
             // Keep the detected TAR compression variant even when
             // the archive name does not carry it.
@@ -60344,6 +60457,193 @@ mod tests {
     }
 
     #[test]
+    fn sevenz_header_encryption_survives_password_only_update() {
+        let _lock = env_lock();
+        let dir = unique_temp_dir("rustrar-7z-hp-update").unwrap();
+        let alpha = dir.join("alpha-secret.txt");
+        let beta = dir.join("beta-secret.txt");
+        fs::write(&alpha, b"alpha payload").unwrap();
+        fs::write(&beta, b"beta payload").unwrap();
+        let arc = dir.join("arc.7z");
+        env::set_var("RUSTAR_HP", "1");
+        set_password(Some("hp-update-pw".to_string()));
+        create_archive(&arc, &[alpha.to_string_lossy().into_owned()]).unwrap();
+        // Update with -p only (no -hp): the rebuild must
+        // keep the headers encrypted instead of writing
+        // every carried-over name in plain form.
+        env::remove_var("RUSTAR_HP");
+        update_archive(&arc, &[beta.to_string_lossy().into_owned()], false)
+            .unwrap();
+        assert!(
+            sevenz_open(&arc).unwrap().archive().header_encrypted,
+            "password-only update must preserve header encryption"
+        );
+        let names: Vec<String> = list_entry_infos(&arc)
+            .unwrap()
+            .into_iter()
+            .map(|info| info.name)
+            .collect();
+        assert_eq!(names, ["alpha-secret.txt", "beta-secret.txt"]);
+        set_password(None);
+        assert!(
+            list_entry_infos(&arc).is_err(),
+            "names must stay hidden without the password"
+        );
+        // Freshen and synchronize rebuild through the same
+        // route and must preserve it too.
+        set_password(Some("hp-update-pw".to_string()));
+        fs::write(&beta, b"beta payload, newer and longer").unwrap();
+        update_archive(&arc, &[beta.to_string_lossy().into_owned()], true)
+            .unwrap();
+        assert!(sevenz_open(&arc).unwrap().archive().header_encrypted);
+        add_update_archive(&arc, &[alpha.to_string_lossy().into_owned()], 3)
+            .unwrap();
+        assert!(sevenz_open(&arc).unwrap().archive().header_encrypted);
+        let names: Vec<String> = list_entry_infos(&arc)
+            .unwrap()
+            .into_iter()
+            .map(|info| info.name)
+            .collect();
+        assert_eq!(names, ["alpha-secret.txt"]);
+        // A plain-header encrypted archive is not
+        // upgraded either: preservation follows the
+        // existing archive, in both directions.
+        let plain = dir.join("plain.7z");
+        create_archive(&plain, &[alpha.to_string_lossy().into_owned()]).unwrap();
+        update_archive(&plain, &[beta.to_string_lossy().into_owned()], false)
+            .unwrap();
+        assert!(!sevenz_open(&plain).unwrap().archive().header_encrypted);
+        set_password(None);
+        assert_eq!(list_entry_infos(&plain).unwrap().len(), 2);
+        // The byte-split volume route reassembles, updates
+        // and resplits; header encryption survives it too.
+        let split = dir.join("split.7z");
+        env::set_var("RUSTAR_HP", "1");
+        env::set_var("RUSTAR_VOLUME", "200");
+        set_password(Some("hp-update-pw".to_string()));
+        create_archive(&split, &[alpha.to_string_lossy().into_owned()]).unwrap();
+        env::remove_var("RUSTAR_VOLUME");
+        env::remove_var("RUSTAR_HP");
+        update_split_volume_set(
+            &split,
+            &[beta.to_string_lossy().into_owned()],
+            false,
+            false,
+        )
+        .unwrap();
+        let mut parts = existing_volume_files(&split);
+        parts.sort();
+        assert!(parts.len() > 1, "expected a split set, got {parts:?}");
+        let mut joined = Vec::new();
+        for part in &parts {
+            joined.extend(fs::read(part).unwrap());
+        }
+        let joined_path = dir.join("joined.7z");
+        fs::write(&joined_path, &joined).unwrap();
+        assert!(
+            sevenz_open(&joined_path).unwrap().archive().header_encrypted,
+            "split-volume update must preserve header encryption"
+        );
+        set_password(None);
+        assert!(list_entry_infos(&joined_path).is_err());
+        env::remove_var("RUSTAR_HP");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sign_trailer_is_salted_and_legacy_form_still_verifies() {
+        // HMAC-SHA256 known answer (RFC 4231, case 1),
+        // so the salted derivation rests on a checked
+        // primitive, not only on sign/verify agreeing.
+        let mac = hmac_sha256_bytes(&[0x0bu8; 20], b"Hi There");
+        let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // Different salts derive different keys.
+        assert_ne!(
+            derive_sign_key_salted("pw", &[1u8; SIGN_SALT_LEN]),
+            derive_sign_key_salted("pw", &[2u8; SIGN_SALT_LEN])
+        );
+        let _lock = env_lock();
+        let dir = unique_temp_dir("rustrar-sign-salt").unwrap();
+        let src = dir.join("a.txt");
+        fs::write(&src, vec![b'A'; 2000]).unwrap();
+        set_password(None);
+        env::remove_var("RUSTAR_HP");
+        let one = dir.join("one.zip");
+        let two = dir.join("two.zip");
+        create_archive(&one, &[src.to_string_lossy().into_owned()]).unwrap();
+        fs::copy(&one, &two).unwrap();
+        let plain_len = fs::metadata(&one).unwrap().len();
+        set_password(Some("sign-salt-pw".to_string()));
+        sign_archive(&one).unwrap();
+        sign_archive(&two).unwrap();
+        // Same archive, same password: the random salt
+        // makes the trailers differ, so no derivation can
+        // be precomputed once for the password.
+        let one_bytes = fs::read(&one).unwrap();
+        let two_bytes = fs::read(&two).unwrap();
+        assert_eq!(one_bytes.len() as u64, plain_len + SIGN_FOOTER_V2 as u64);
+        assert_ne!(one_bytes, two_bytes, "salted signatures must differ");
+        assert_eq!(
+            &one_bytes[plain_len as usize..plain_len as usize + 16],
+            SIGN_MAGIC_V2
+        );
+        verify_archive(&one).unwrap();
+        verify_archive(&two).unwrap();
+        // The signed archive still lists as a plain ZIP.
+        assert_eq!(list_entry_infos(&one).unwrap().len(), 1);
+        set_password(Some("wrong-pw".to_string()));
+        assert!(verify_archive(&one).is_err());
+        set_password(Some("sign-salt-pw".to_string()));
+        // Stacking with a recovery record keeps working
+        // over the salted form.
+        protect(&one, 10).unwrap();
+        verify_archive(&one).unwrap();
+        rr_cmd(&one, 0).unwrap();
+        verify_archive(&one).unwrap();
+        // A legacy unsalted trailer still verifies and
+        // unsigns, and re-signing upgrades it to the
+        // salted form.
+        let legacy = dir.join("legacy.zip");
+        fs::copy(&two, &legacy).unwrap();
+        truncate_file_to(&legacy, plain_len).unwrap();
+        let mac = hmac_sha256_file(
+            &derive_sign_key("sign-salt-pw"),
+            &legacy,
+            plain_len,
+        )
+        .unwrap();
+        {
+            let mut out = fs::OpenOptions::new()
+                .append(true)
+                .open(&legacy)
+                .unwrap();
+            out.write_all(SIGN_MAGIC).unwrap();
+            out.write_all(&plain_len.to_le_bytes()).unwrap();
+            out.write_all(&mac).unwrap();
+        }
+        assert_eq!(
+            fs::metadata(&legacy).unwrap().len(),
+            plain_len + SIGN_FOOTER as u64
+        );
+        verify_archive(&legacy).unwrap();
+        sign_archive(&legacy).unwrap();
+        assert_eq!(
+            fs::metadata(&legacy).unwrap().len(),
+            plain_len + SIGN_FOOTER_V2 as u64,
+            "re-signing replaces the unsalted trailer with the salted form"
+        );
+        verify_archive(&legacy).unwrap();
+        unsign_archive(&legacy).unwrap();
+        assert_eq!(fs::metadata(&legacy).unwrap().len(), plain_len);
+        set_password(None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn trailer_stack_edits_and_sfx_rr_verification() {
         let dir = unique_temp_dir("rustrar-trailer-stack").unwrap();
         let a = dir.join("a.txt");
@@ -64507,7 +64807,7 @@ mod tests {
         env::remove_var("RUSTAR_HP");
         set_password(Some("hp-default-pw".to_string()));
         let plain = dir.join("plain.7z");
-        create_7z(&plain, std::slice::from_ref(&entry)).unwrap();
+        create_7z(&plain, std::slice::from_ref(&entry), false).unwrap();
         set_password(None);
         let names: Vec<String> = list_entry_infos(&plain)
             .unwrap()
@@ -64518,7 +64818,7 @@ mod tests {
         env::set_var("RUSTAR_HP", "1");
         set_password(Some("hp-default-pw".to_string()));
         let hidden = dir.join("hidden.7z");
-        create_7z(&hidden, std::slice::from_ref(&entry)).unwrap();
+        create_7z(&hidden, std::slice::from_ref(&entry), false).unwrap();
         set_password(None);
         env::remove_var("RUSTAR_HP");
         assert!(list_entry_infos(&hidden).is_err());
@@ -65838,7 +66138,7 @@ mod tests {
         env::set_var("RUSTAR_HP", "1");
         set_password(None);
         let hidden = dir.join("hidden.7z");
-        assert!(create_7z(&hidden, &[]).is_err());
+        assert!(create_7z(&hidden, &[], false).is_err());
         assert!(!hidden.exists());
         env::remove_var("RUSTAR_HP");
 

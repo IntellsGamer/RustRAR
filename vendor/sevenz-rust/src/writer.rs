@@ -744,6 +744,7 @@ mod tests {
 
     #[test]
     fn each_folder_gets_fresh_salt_and_iv_at_standard_cycles() {
+        let _lock = crate::aes256sha256::kdf_budget_test_lock();
         crate::reset_kdf_budget();
         let bytes = build(
             &[
@@ -769,6 +770,7 @@ mod tests {
 
     #[test]
     fn small_archive_header_encryption_does_not_leak_names() {
+        let _lock = crate::aes256sha256::kdf_budget_test_lock();
         crate::reset_kdf_budget();
         // One tiny entry: the encoded header is larger
         // than the raw header, which used to trigger a
@@ -819,6 +821,7 @@ mod tests {
 
     #[test]
     fn opening_archives_does_not_reset_kdf_budget() {
+        let _lock = crate::aes256sha256::kdf_budget_test_lock();
         crate::reset_kdf_budget();
         let bytes = build(&[("a.txt", b"data")], true);
         // Spend the whole budget on unrelated derivations,

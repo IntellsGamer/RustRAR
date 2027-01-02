@@ -132,15 +132,23 @@ impl<R: Read + Seek> Seek for Aes256Sha256Decoder<R> {
 /// budget spans every archive an operation opens; it
 /// resets only when the caller starts a new operation
 /// (see `reset_kdf_budget`), never per archive, per
-/// entry, or per validation candidate. Derivations for
-/// writing are not charged: their cycle count and
+/// entry, or per validation candidate. The work total
+/// is process-wide, not per thread: parallel workers
+/// each opening the archive charge the same aggregate,
+/// so spawning more threads cannot multiply the total
+/// derivation work an archive can demand. Derivations
+/// for writing are not charged: their cycle count and
 /// folder count come from the caller, not from an
 /// untrusted archive.
 const KDF_WORK_BUDGET: u64 = 1 << 34;
 const KDF_CACHE_ENTRIES: usize = 64;
 
+/// Aggregate derivation work charged in the current
+/// operation, across every thread.
+static KDF_WORK: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 struct KdfState {
-    work: u64,
     // (SHA-256 of the password, coder properties, key, IV).
     // The password itself is never retained.
     cache: Vec<([u8; 32], Vec<u8>, [u8; 32], [u8; 16])>,
@@ -148,7 +156,33 @@ struct KdfState {
 
 thread_local! {
     static KDF_STATE: std::cell::RefCell<KdfState> =
-        const { std::cell::RefCell::new(KdfState { work: 0, cache: Vec::new() }) };
+        const { std::cell::RefCell::new(KdfState { cache: Vec::new() }) };
+}
+
+/// Charge `work` against the aggregate budget. The
+/// charge lands before deriving, and a charge that
+/// would pass the budget is refused without counting,
+/// so concurrent workers cannot each spend up to the
+/// budget on their own.
+fn charge_kdf_work(work: u64) -> Result<(), crate::Error> {
+    let mut total = KDF_WORK.load(std::sync::atomic::Ordering::SeqCst);
+    loop {
+        let next = total
+            .checked_add(work)
+            .filter(|next| *next <= KDF_WORK_BUDGET)
+            .ok_or_else(|| {
+                crate::Error::other("AES256 key derivation work limit exceeded")
+            })?;
+        match KDF_WORK.compare_exchange_weak(
+            total,
+            next,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        ) {
+            Ok(_) => return Ok(()),
+            Err(current) => total = current,
+        }
+    }
 }
 
 /// Start a fresh aggregate derivation budget, dropping
@@ -158,10 +192,9 @@ thread_local! {
 /// reopening per entry or validating candidate after
 /// candidate cannot multiply the total derivation work.
 pub fn reset_kdf_budget() {
+    KDF_WORK.store(0, std::sync::atomic::Ordering::SeqCst);
     KDF_STATE.with(|state| {
-        let mut state = state.borrow_mut();
-        state.work = 0;
-        wipe_kdf_cache(&mut state);
+        wipe_kdf_cache(&mut state.borrow_mut());
     });
 }
 
@@ -189,7 +222,17 @@ fn wipe_kdf_cache(state: &mut KdfState) {
 
 #[cfg(test)]
 pub(crate) fn exhaust_kdf_budget_for_test() {
-    KDF_STATE.with(|state| state.borrow_mut().work = KDF_WORK_BUDGET);
+    KDF_WORK.store(KDF_WORK_BUDGET, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Serializes tests that reset, exhaust, or depend on
+/// the process-wide budget: a reset or exhaustion in
+/// one test must not land inside another test's
+/// derivations.
+#[cfg(test)]
+pub(crate) fn kdf_budget_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn get_aes_key(properties: &[u8], password: &[u8]) -> Result<([u8; 32], [u8; 16]), crate::Error> {
@@ -287,17 +330,7 @@ fn get_aes_key_charged(
                 .max(64)
                 .checked_mul(1u64 << num_cycles_power)
                 .ok_or_else(|| crate::Error::other("AES256 key derivation work limit exceeded"))?;
-            KDF_STATE.with(|state| {
-                let mut state = state.borrow_mut();
-                state.work = state
-                    .work
-                    .checked_add(work)
-                    .filter(|total| *total <= KDF_WORK_BUDGET)
-                    .ok_or_else(|| {
-                        crate::Error::other("AES256 key derivation work limit exceeded")
-                    })?;
-                Ok::<(), crate::Error>(())
-            })?;
+            charge_kdf_work(work)?;
         }
         let mut sha = sha2::Sha256::default();
         let mut extra = [0u8; 8];
@@ -563,6 +596,8 @@ mod tests {
 
     #[test]
     fn aes_key_cycles_are_bounded() {
+        let _lock = kdf_budget_test_lock();
+        reset_kdf_budget();
         // One salt byte and one IV byte: b0 carries the
         // cycle count plus the IV-size high bit, b1 the
         // salt-size high nibble.
@@ -580,6 +615,8 @@ mod tests {
 
     #[test]
     fn aes_properties_must_be_exact_shape() {
+        let _lock = kdf_budget_test_lock();
+        reset_kdf_budget();
         // Trailing bytes past the declared salt and IV.
         assert!(get_aes_key(&[0x40, 0x10, 1, 2, 3], b"password").is_err());
         // Declared salt/IV longer than the block.
@@ -592,6 +629,7 @@ mod tests {
 
     #[test]
     fn aes_key_work_budget_covers_long_passwords_and_aggregate() {
+        let _lock = kdf_budget_test_lock();
         reset_kdf_budget();
         // A 1 MiB password at a modest cycle count hashes
         // gigabytes: refused before deriving, not after.
@@ -602,7 +640,7 @@ mod tests {
         // reuses it even with the budget spent, while a
         // different salt is charged and refused.
         let first = get_aes_key(&[8 | 0x40, 0x10, 1, 2], b"password").unwrap();
-        KDF_STATE.with(|state| state.borrow_mut().work = KDF_WORK_BUDGET);
+        exhaust_kdf_budget_for_test();
         assert_eq!(
             get_aes_key(&[8 | 0x40, 0x10, 1, 2], b"password").unwrap(),
             first
@@ -624,16 +662,55 @@ mod tests {
         // bytes would fit in the remaining 32 MiB, the
         // per-cycle floor does not.
         reset_kdf_budget();
-        KDF_STATE.with(|state| {
-            state.borrow_mut().work = KDF_WORK_BUDGET - 32 * 1024 * 1024;
-        });
+        KDF_WORK.store(
+            KDF_WORK_BUDGET - 32 * 1024 * 1024,
+            std::sync::atomic::Ordering::SeqCst,
+        );
         assert!(get_aes_key(&[20 | 0x40, 0x10, 1, 2], b"password").is_err());
+        reset_kdf_budget();
+    }
+
+    #[test]
+    fn aes_key_work_budget_is_aggregate_across_threads() {
+        let _lock = kdf_budget_test_lock();
+        reset_kdf_budget();
+        // Leave room for exactly one small derivation.
+        // Workers on other threads charge the same total:
+        // the first succeeds and every later one refuses,
+        // where a per-thread budget would let each worker
+        // derive once. Distinct salts keep the per-thread
+        // key cache from reusing the first derivation.
+        let charge = 64u64 << 8;
+        KDF_WORK.store(
+            KDF_WORK_BUDGET - charge,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let mut handles = Vec::new();
+        for salt in 1..=4u8 {
+            handles.push(std::thread::spawn(move || {
+                get_aes_key(&[8 | 0x40, 0x10, salt, 2], b"password").is_ok()
+            }));
+        }
+        let succeeded = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .filter(|ok| *ok)
+            .count();
+        assert_eq!(succeeded, 1, "workers share one aggregate budget");
+        // A worker spawned after the budget is spent is
+        // charged against the spent total, not a fresh one.
+        let late = std::thread::spawn(|| {
+            get_aes_key(&[8 | 0x40, 0x10, 9, 2], b"password").is_ok()
+        });
+        assert!(!late.join().unwrap());
         reset_kdf_budget();
     }
 
     #[cfg(feature = "compress")]
     #[test]
     fn test_aes_codec() {
+        let _lock = kdf_budget_test_lock();
+        reset_kdf_budget();
         let mut encoded = vec![];
         let mut writer = CountingWriter::new(&mut encoded);
         let pwd: Password = "1234".into();
