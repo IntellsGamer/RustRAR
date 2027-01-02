@@ -414,8 +414,17 @@ pub struct App {
     rename_identity: Option<crate::ArchiveIdentity>,
     pending_delete: Option<Vec<String>>,
     delete_extra: usize,
+    /// Archive and identity the delete confirmation and
+    /// comment dialog were opened from, bound like the
+    /// rename dialog: confirming after the file changed
+    /// must not delete entries from, or write a comment
+    /// onto, a different version than the one shown.
+    delete_archive: Option<PathBuf>,
+    delete_identity: Option<crate::ArchiveIdentity>,
     show_comment: bool,
     comment_text: String,
+    comment_archive: Option<PathBuf>,
+    comment_identity: Option<crate::ArchiveIdentity>,
     info_window: Option<(String, String)>,
     show_favorites: bool,
     show_themes: bool,
@@ -571,7 +580,11 @@ fn with_env<T>(env: &OpEnv, work: impl FnOnce() -> T) -> T {
     }
     let previous_password = crate::password();
     crate::set_password(env.password.clone());
+    // The cached -ierr/-idq state follows the snapshot,
+    // not the launch switches, and is restored after.
+    let _message_control = crate::MessageControlGuard::from_env();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    drop(_message_control);
     if !env.keep_password {
         crate::set_password(previous_password);
     }
@@ -1379,8 +1392,12 @@ impl Default for App {
             rename_identity: None,
             pending_delete: None,
             delete_extra: 0,
+            delete_archive: None,
+            delete_identity: None,
             show_comment: false,
             comment_text: String::new(),
+            comment_archive: None,
+            comment_identity: None,
             info_window: None,
             show_favorites: false,
             show_themes: false,
@@ -2273,15 +2290,38 @@ impl App {
         let extra = self.name_op_extra(&names);
         if extra > 0 {
             self.delete_extra = extra;
+            self.delete_archive = self.archive.clone();
+            self.delete_identity = self.archive_identity;
             self.pending_delete = Some(names);
             return;
         }
         self.spawn_delete(names);
     }
     fn spawn_delete(&mut self, names: Vec<String>) {
-        let Some(p) = self.archive.clone() else { return };
+        // A confirmed delete acts on the version the
+        // confirmation showed; an immediate delete acts on
+        // the loaded version. Either way the worker
+        // revalidates before deleting by name.
+        // Take the binding either way: a refused confirm
+        // must not leave it to bind a later delete.
+        let bound_archive = self.delete_archive.take();
+        let bound_identity = self.delete_identity.take();
+        let (target, identity) = match &bound_archive {
+            Some(_) => (bound_archive.as_deref(), bound_identity),
+            None => (self.archive.as_deref(), self.archive_identity),
+        };
+        let Some(p) = self.dialog_target(target, identity) else {
+            self.status = "The archive changed since the delete dialog opened; reopen it and delete again".into();
+            return;
+        };
         let snapshot = self.env_snapshot(&[]);
         self.spawn_job("Deleting", snapshot, move || {
+            if crate::archive_identity(&p).ok() != identity {
+                return Err(
+                    "Delete failed: the archive changed since it was opened; reopen it and delete again"
+                        .to_string(),
+                );
+            }
             crate::delete_entries(&p, &names)
                 .map(|()| {
                     JobOutcome::Refresh(
@@ -2300,7 +2340,30 @@ impl App {
         self.rename_archive = None;
         self.rename_identity = None;
         self.pending_delete = None;
+        self.delete_archive = None;
+        self.delete_identity = None;
         self.show_comment = false;
+        self.comment_archive = None;
+        self.comment_identity = None;
+    }
+    /// The archive a dialog confirm may act on: only the
+    /// one the dialog was opened from, still loaded and
+    /// still the same file version.
+    fn dialog_target(
+        &self,
+        dialog_archive: Option<&Path>,
+        dialog_identity: Option<crate::ArchiveIdentity>,
+    ) -> Option<PathBuf> {
+        rename_target_archive(
+            dialog_archive,
+            dialog_identity,
+            self.archive.as_deref(),
+            self.archive_identity,
+        )
+        .map(Path::to_path_buf)
+        .filter(|path| {
+            crate::archive_identity(path).ok() == dialog_identity
+        })
     }
     fn rename_selected(&mut self) {
         // One row only: renaming the first of several
@@ -2326,20 +2389,16 @@ impl App {
     /// one the dialog was opened from, still loaded and
     /// still the same file version.
     fn rename_target(&self) -> Option<PathBuf> {
-        rename_target_archive(
+        self.dialog_target(
             self.rename_archive.as_deref(),
             self.rename_identity,
-            self.archive.as_deref(),
-            self.archive_identity,
         )
-        .map(Path::to_path_buf)
-        .filter(|path| {
-            crate::archive_identity(path).ok() == self.rename_identity
-        })
     }
     fn comment_selected(&mut self) {
         let Some(p) = self.archive.clone() else { return };
         self.comment_text = archive_comment_text(&p);
+        self.comment_archive = Some(p);
+        self.comment_identity = self.archive_identity;
         self.show_comment = true;
     }
     fn copy_files_clipboard(&mut self) {
@@ -5111,11 +5170,15 @@ impl App {
                     }
                     if ui.button("Cancel").clicked() {
                         self.pending_delete = None;
+                        self.delete_archive = None;
+                        self.delete_identity = None;
                     }
                 });
             });
         if !open {
             self.pending_delete = None;
+            self.delete_archive = None;
+            self.delete_identity = None;
         }
     }
     fn comment_window(&mut self, ctx: &egui::Context) {
@@ -5135,10 +5198,22 @@ impl App {
                 );
                 ui.horizontal(|ui| {
                     if ui.button("OK").clicked() {
-                        if let Some(p) = self.archive.clone() {
+                        if let Some(p) = self.dialog_target(
+                            self.comment_archive.as_deref(),
+                            self.comment_identity,
+                        ) {
                             let text = self.comment_text.clone();
+                            let identity = self.comment_identity;
                             let snapshot = self.env_snapshot(&[]);
                             self.spawn_job("Saving comment", snapshot, move || {
+                                if crate::archive_identity(&p).ok()
+                                    != identity
+                                {
+                                    return Err(
+                                        "Comment failed: the archive changed since the comment dialog opened; reopen it and save again"
+                                            .to_string(),
+                                    );
+                                }
                                 crate::comment(&p, Some(&text))
                                     .map(|()| {
                                         JobOutcome::Refresh(
@@ -5148,16 +5223,24 @@ impl App {
                                     })
                                     .map_err(|e| format!("Comment failed: {e}"))
                             });
+                        } else {
+                            self.status = "The archive changed since the comment dialog opened; reopen it and save again".into();
                         }
                         self.show_comment = false;
+                        self.comment_archive = None;
+                        self.comment_identity = None;
                     }
                     if ui.button("Cancel").clicked() {
                         self.show_comment = false;
+                        self.comment_archive = None;
+                        self.comment_identity = None;
                     }
                 });
             });
         if !open {
             self.show_comment = false;
+            self.comment_archive = None;
+            self.comment_identity = None;
         }
     }
     fn info_window(&mut self, ctx: &egui::Context) {
@@ -6837,13 +6920,20 @@ pub fn run(archive: Option<PathBuf>) -> std::io::Result<()> {
             let (fallback, relaunch) = render_fallback(
                 started.load(std::sync::atomic::Ordering::SeqCst),
                 std::env::var_os("RUSTRAR_MESA").is_some(),
-                std::env::var("LIBGL_ALWAYS_SOFTWARE").is_ok_and(|v| v == "1"),
+                std::env::var("LIBGL_ALWAYS_SOFTWARE").is_ok_and(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                }),
             );
             if !fallback {
                 return Err(e);
             }
-            if relaunch && relaunch_with_mesa(&archive) {
-                return Ok(());
+            if relaunch {
+                if let Some(result) = relaunch_with_mesa(&archive) {
+                    return result;
+                }
             }
             eprintln!("rustrar: OpenGL failed ({e}), trying wgpu");
             run_with(eframe::Renderer::Wgpu, archive, &started)
@@ -6856,11 +6946,19 @@ pub fn run(archive: Option<PathBuf>) -> std::io::Result<()> {
 /// does not decide whether the window opens. Running the
 /// same path keeps portable-mode config resolution and
 /// every other exe-relative lookup identical to this
-/// copy. Returns true when spawned; the child carries
-/// the marker, so its own failure falls through to wgpu
-/// instead of relaunching again.
-fn relaunch_with_mesa(archive: &Option<PathBuf>) -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
+/// copy. The child carries the marker, so its own
+/// failure falls through to wgpu instead of relaunching
+/// again. This process waits for the child, exactly as
+/// it would have waited for its own window: a spawn that
+/// succeeded is not a window that opened, and reporting
+/// success for a child that died at startup would lose
+/// both the error and the fallback. None means the child
+/// could not be spawned at all, so the caller falls
+/// through to wgpu here.
+fn relaunch_with_mesa(
+    archive: &Option<PathBuf>,
+) -> Option<std::io::Result<()>> {
+    let Ok(exe) = std::env::current_exe() else { return None };
     let mut cmd = std::process::Command::new(&exe);
     // A fresh GUI copy: no credentials, and none of the
     // launching process's operation choices or role guards
@@ -6874,7 +6972,14 @@ fn relaunch_with_mesa(archive: &Option<PathBuf>) -> bool {
     if let Some(a) = archive {
         cmd.arg(a);
     }
-    cmd.spawn().is_ok()
+    let mut child = cmd.spawn().ok()?;
+    Some(match child.wait() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(std::io::Error::other(format!(
+            "software-rendering copy exited with {status}"
+        ))),
+        Err(e) => Err(e),
+    })
 }
 
 fn run_with(

@@ -1647,6 +1647,7 @@ struct EnvGuard {
     saved: Vec<(String, Option<std::ffi::OsString>)>,
     outermost: bool,
     _lock: Option<crate::EnvLockGuard>,
+    _message_control: Option<crate::MessageControlGuard>,
 }
 impl EnvGuard {
     fn new() -> Self {
@@ -1675,6 +1676,7 @@ impl EnvGuard {
             saved: Vec::new(),
             outermost,
             _lock: lock,
+            _message_control: None,
         };
         if outermost {
             // Credentials never ride the environment during
@@ -1698,6 +1700,10 @@ impl EnvGuard {
             if apply_settings {
                 apply_settings_env(&crate::load_settings());
             }
+            // Cached -ierr/-idq state follows the cleared
+            // snapshot, not the launch switches.
+            guard._message_control =
+                Some(crate::MessageControlGuard::from_env());
         }
         guard
     }
@@ -12018,6 +12024,17 @@ fn do_delete(app: *mut App) {
         } else {
             String::new()
         };
+        // The confirmation names entries of the listed
+        // version; if the file changed under the dialog,
+        // deleting by name would act on a different one.
+        let delete_identity = (*app).archive_identity;
+        if archive_identity(&archive) != delete_identity {
+            err_box(
+                (*app).hwnd,
+                "The archive changed since it was opened; reopen it before deleting.",
+            );
+            return;
+        }
         if !confirm(
             (*app).hwnd,
             &format!(
@@ -12034,6 +12051,12 @@ fn do_delete(app: *mut App) {
         let names_worker = names.clone();
         let outcome = run_worker(owner, "Deleting entries", move |_cancel| {
             let _guard = EnvGuard::new();
+            if archive_identity(&archive_worker) != delete_identity {
+                return Err(
+                    "Delete failed: the archive changed since it was opened; reopen it and delete again"
+                        .to_string(),
+                );
+            }
             crate::delete_entries(&archive_worker, &names_worker)
                 .map(|()| {
                     format!(
@@ -12232,6 +12255,17 @@ fn show_archive_comment(app: *mut App, archive: &Path) {
 fn comment_dialog(app: *mut App) {
     unsafe {
         let Some(archive) = require_archive(app) else { return };
+        // The prefill is the listed version's comment;
+        // saving it onto a changed file would overwrite
+        // that version's comment with this one's.
+        let comment_identity = (*app).archive_identity;
+        if archive_identity(&archive) != comment_identity {
+            err_box(
+                (*app).hwnd,
+                "The archive changed since it was opened; reopen it before editing the comment.",
+            );
+            return;
+        }
         let mut spec = DlgSpec::new("Archive comment", 320, 200);
         spec.controls = vec![
             label(ALWAYS, 8, 8, 304, "Comment:"),
@@ -12329,6 +12363,12 @@ fn comment_dialog(app: *mut App) {
             let text = result.get(101).to_string();
             let outcome = run_worker(owner, "Setting comment", move |_cancel| {
                 let _guard = EnvGuard::new();
+                if archive_identity(&archive_worker) != comment_identity {
+                    return Err(
+                        "Comment failed: the archive changed since it was opened; reopen it and edit the comment again"
+                            .to_string(),
+                    );
+                }
                 crate::comment(&archive_worker, Some(&text))
                     .map(|()| format!("Comment set on {}", archive_worker.display()))
                     .map_err(|e| format!("Comment failed: {e}"))

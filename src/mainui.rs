@@ -239,11 +239,38 @@ pub fn activate_show_command(iconic: bool) -> i32 {
 /// path, the actual failure after a preamble) is worse
 /// than a light box in a dark theme.
 pub fn msg_box_wrapped_lines(text: &str) -> usize {
+    // Width, not character count: wide (CJK, fullwidth,
+    // emoji) glyphs take two cells and a tab advances to
+    // the next multiple of eight, so counting characters
+    // under-measures exactly the texts most likely to be
+    // clipped by the height cap.
+    fn char_width(c: char) -> usize {
+        match c {
+            '\u{1100}'..='\u{115f}'
+            | '\u{2e80}'..='\u{a4cf}'
+            | '\u{ac00}'..='\u{d7a3}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{fe30}'..='\u{fe6f}'
+            | '\u{ff00}'..='\u{ff60}'
+            | '\u{ffe0}'..='\u{ffe6}'
+            | '\u{1f300}'..='\u{1f64f}'
+            | '\u{1f900}'..='\u{1f9ff}'
+            | '\u{20000}'..='\u{3fffd}' => 2,
+            _ => 1,
+        }
+    }
     text.lines()
         .map(|line| {
-            let chars = line.chars().count();
-            (chars / 52).max(1)
-                + usize::from(chars % 52 > 0 && chars > 52)
+            let mut width = 0usize;
+            for c in line.chars() {
+                if c == '\t' {
+                    width += 8 - (width % 8);
+                } else {
+                    width += char_width(c);
+                }
+            }
+            (width / 52).max(1)
+                + usize::from(width % 52 > 0 && width > 52)
         })
         .sum::<usize>()
         .max(1)
@@ -605,6 +632,15 @@ mod tests {
         assert!(!dark_msg_box_fits(&"x".repeat(52 * 18 + 1)));
         assert!(!dark_msg_box_fits(&"line\n".repeat(19)));
         assert_eq!(msg_box_wrapped_lines(""), 1);
+        // Wide glyphs and tabs measure by width: half as
+        // many wide characters fill the same lines.
+        assert!(dark_msg_box_fits(&"\u{6f22}".repeat(26 * 18)));
+        assert!(!dark_msg_box_fits(&"\u{6f22}".repeat(26 * 18 + 1)));
+        assert_eq!(msg_box_wrapped_lines("\t"), 1);
+        assert_eq!(
+            msg_box_wrapped_lines(&format!("{}\tx", "x".repeat(51))),
+            2
+        );
     }
 
     #[test]
