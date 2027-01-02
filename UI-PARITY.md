@@ -47,6 +47,11 @@ extracted or third-party artwork is distributed.
 - Legacy CAB/ARJ/LZH/UUE/Z/ISO/UDF are dispatched by format
   detection for list/extract/test/info/hash in CLI and both
   GUIs, unpack-only; Deflate64 is wired for ZIP method 9.
+  Detection is by header magic or volume descriptors for
+  those and for ZIP/7z/RAR, while plain TAR is recognized
+  by its `.tar` name and a compressed TAR by a TAR name
+  (`.tar.gz`, `.tgz` and the like), so a gzip TAR named
+  only `.gz` reads as a single stream.
 - Screenshot evidence comes from the manually dispatched CI
   build workflow: its Windows job installs the app and captures
   the main window and dialogs in light and dark theme. That

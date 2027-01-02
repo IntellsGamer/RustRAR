@@ -92,19 +92,23 @@ context-menu cascade. Windows 11 may still show its one-time
 - **Encryption stays encryption.** Salvaging or
   converting an encrypted archive never quietly turns
   it into a plain one, header encryption (`-hp`) always
-  hides the file names, and every part of a 7z archive
-  gets its own fresh salt and IV. A password vault
-  reached through a link is refused instead of followed.
-- **Work limits cover the whole operation.** Forged
-  archives that demand endless password hashing or
-  validation are stopped by one shared budget across
-  every archive, entry and retry in the operation, so
-  reopening a file cannot restart the allowance.
-- **Decisions apply to the file you saw.** Renames,
-  archive information actions and dialog choices are
-  checked against the exact archive version that was
-  listed; if the file changed underneath, the operation
-  refuses instead of acting on different bytes.
+  hides the file names, and every encrypted folder of a
+  7z archive gets its own fresh salt and IV. A password
+  vault file (or its lock file) that is itself a link
+  is refused instead of followed.
+- **Work limits cover the whole operation.** In the
+  formats where the archive chooses the password-hash
+  cost (RAR and 7z), forged archives that demand
+  endless hashing are stopped by one shared budget
+  across the archives, entries and retries of an
+  operation, so reopening a file cannot restart the
+  allowance.
+- **Decisions apply to the file you saw.** Rename,
+  archive-information and dialog actions that act on a
+  listed archive re-check it against the exact archive
+  version that was listed; if the file changed
+  underneath, the operation refuses instead of acting
+  on different bytes.
 - **Releases carry their source.** Each release now
   publishes the Source archive built from the same
   tagged commit as the installer and portable builds,
@@ -338,15 +342,17 @@ The familiar archive manager, rebuilt in Rust. Free for everyone, forever.
   at RustRAR, so no dangling ProgId is left behind.
 - CLI: `rustrar l|x|e|a|t <archive> ...`, plus `repair`, `protect`,
   `hash`, `convert`, `comment`, `split`/`join`, `sfx`, `bench`, `info`,
-  `d` delete, `rn` rename, `u` update, `f` freshen, `find`, `cat`, `config`,
+  `d` delete, `rn` rename (ZIP and RAR archives only;
+  other formats refuse), `u` update, `f` freshen, `find`, `cat`, `config`,
   `scan` (run configured `scan_cmd` per extracted file, `%f` = path),
   `lock`/`unlock` (RAR lock flag; ZIP has no lock flag in its
   format, so ZIP lock is a RustRAR comment marker that RustRAR's
   modification commands refuse on and other tools ignore).
   Password manager: `passwords list|add <name>|delete <name>|change-master`
   stores named archive passwords in an encrypted vault beside the
-  config (PBKDF2-HMAC-SHA256 + AES-256-CBC + HMAC, master password
-  from `RUSTAR_MASTER_PASSWORD` or stdin, saved password from
+  config (PBKDF2-HMAC-SHA256 at 600,000 rounds + AES-256-CBC + HMAC;
+  a vault or lock file that is itself a link is refused), master
+  password from `RUSTAR_MASTER_PASSWORD` or stdin, saved password from
   `RUSTAR_SAVED_PASSWORD` or stdin, never argv); use one with
   `-pm<name>`. GUI: Options > Password manager.
   Options: `-p<password>` (ZIP AES-256, 7z AES-256; tar refuses),
@@ -431,6 +437,24 @@ error. An ISO image must carry a primary volume descriptor
 (a Joliet descriptor alone is refused), and a UDF image
 must carry the standard volume recognition sequence.
 Deflate64 (ZIP method 9) is also supported.
+Detection limits: ZIP, 7z and RAR are recognized by
+their header magic whatever the file is named (so JAR
+and ZIPX open as the ZIP containers they are, and a 7z
+payload under another extension still opens as 7z);
+CAB, ARJ, LZH and Z likewise by header magic, and
+ISO/UDF by their volume descriptor sequences. Plain
+TAR is recognized by its `.tar` name, and a compressed
+TAR is told from a single-stream file by the TAR name
+(`.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`,
+`.txz`, `.tar.zst`, `.tzst`): a gzip-compressed TAR
+named only `.gz` is read as a single GZ stream, not as
+an archive of entries. A UUE entry is found by its
+`begin` line within the first 64 KiB of the file
+(1 MiB for `.uue`/`.uu` names). LZH decoding covers
+`-lh0-` to `-lh7-`, directory entries (`-lhd-`) and
+stored `-lz4-`; other recognized LZH methods are a
+clear error, as are CAB folders other than stored,
+MSZIP, Quantum and LZX and ARJ methods other than 0-4.
 Create: ZIP, 7z, RAR5 (methods `-m0` store to `-m5` best, repeat-distance
 tokens, `-md` dictionary 64k–64g declaring a 128 KiB–64 GiB window
 (128 KiB–64 MiB benchmarked; Best mode searches an 8 MiB effective history,
@@ -513,8 +537,17 @@ uncompressed contents plus a combined digest.
 
 ## Profiles, authenticity, estimate, view, wizard, threads
 
-- `rustrar profile save|list|use|delete [name]` — named settings
-  snapshots stored beside the config file; GUI has a profile dropdown.
+- `rustrar profile save|list|use|delete|rename|default|up|down
+  [name]` — named settings snapshots stored in a `profiles`
+  folder beside the config file; GUI has a profile dropdown.
+  A profile snapshot carries settings only: saving one
+  refuses if a secret would be copied into it.
+- Settings import/export (GUI): a bundle file carries the core
+  settings plus `[extra]` and `[favorites]` sections. A
+  malformed bundle, an unknown section, or a file carrying a
+  secret refuses whole, before anything is applied; if saving
+  one part fails after another part was applied, the result is
+  reported as partial rather than as success.
 - `rustrar -p<password> sign <archive.zip>` appends an HMAC-SHA256
   authenticity trailer (key derived by 100k iterated SHA-256);
   `verify` detects any modification or wrong password, and
@@ -694,9 +727,18 @@ CI is not per-push: every workflow (build, benchmark,
 large-benchmark, decoder-oracle and release-assets) is
 manually dispatched (`workflow_dispatch`) only. A green badge
 therefore means the last dispatched run passed, not that every
-commit was built by CI. Release assets are published only from
-a successful build run whose commit the release tag points at
-and whose built version matches the tag.
+commit was built by CI. Every action a workflow uses is
+pinned by commit SHA, and token permissions are granted per
+job at the least level that job needs: read-only for build,
+benchmark and oracle jobs, and in release-assets only the
+final publish job holds `contents: write`, after a read-only
+prepare job has verified the assets. Release assets are
+published only from a successful build run whose commit the
+release tag points at and whose built version matches the
+tag, with each asset's contents (including every shipped
+binary's architecture and version resource, and the Source
+archive's manifest) bound to that version, and an existing
+release asset is never replaced with different bytes.
 
 ## License
 

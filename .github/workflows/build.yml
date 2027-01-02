@@ -1,11 +1,15 @@
 name: build
 # Manual dispatch only, like every workflow here: CI
-# does not run on push. Read-only token: this workflow
-# publishes nothing, it only uploads run artifacts.
+# does not run on push. No token permissions at the top
+# level; each job grants only the read access its
+# checkout needs. This workflow publishes nothing, it
+# only uploads run artifacts. Every action is pinned
+# by commit SHA (the tag or branch it was taken from
+# is in the trailing comment) so a moved tag cannot
+# change what runs here.
 on:
   workflow_dispatch:
-permissions:
-  contents: read
+permissions: {}
 jobs:
   # Second-reader cross-check: independent readers (7-Zip with its
   # RAR codec, libarchive, unar) must extract RustRAR archives
@@ -15,9 +19,15 @@ jobs:
   crosscheck:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
       - name: Install independent readers
         run: |
           sudo apt-get update -q
@@ -62,9 +72,15 @@ jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 180
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
       # Cargo.toml is the single version source: shell/Cargo.toml,
       # Cargo.lock (both workspace packages), the README badge,
       # download links and closing version line, the installer
@@ -1013,7 +1029,7 @@ jobs:
           }
       # always(): gui-evidence must upload even when a drive
       # step fails, that is exactly when the shots are needed.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: RustRAR-windows
