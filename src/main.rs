@@ -245,16 +245,25 @@ impl Drop for DataStdoutGuard {
 /// messages. None for ordinary operations, whose messages
 /// -ierr redirects to stderr.
 fn data_stdout_guard(args: &[String]) -> Option<DataStdoutGuard> {
-    let cmd = args.first().map(|s| s.as_str()).unwrap_or("");
+    // The parsed command, folded like every command: a
+    // switch before it or an upper-case spelling is the
+    // same data command, and its product stays on stdout.
+    let (cmd_idx, cmd_raw) = match args.first().map(String::as_str) {
+        Some(raw @ ("-h" | "--help" | "-V" | "--version")) => (0, raw),
+        _ => parsed_command(args).unwrap_or((0, "")),
+    };
+    let cmd_owned = cmd_raw.to_ascii_lowercase();
+    let cmd = cmd_owned.as_str();
     let data = matches!(
         cmd,
         "l" | "list" | "v" | "lb" | "vb" | "lt" | "vt" | "la" | "va"
             | "lat" | "lta" | "vat" | "vta" | "lbt" | "ltb" | "info"
             | "i" | "hash" | "find" | "cat" | "p" | "cw" | "config"
             | "profile" | "passwords" | "bench" | "b" | "estimate"
-            | "view" | "scan" | "-h" | "--help" | "help" | "h" | "-V"
+            | "view" | "scan" | "-h" | "--help" | "help" | "h" | "-v"
             | "--version" | "version"
-    ) || (matches!(cmd, "c" | "comment") && args.len() <= 2)
+    ) || (matches!(cmd, "c" | "comment")
+        && args.len() <= cmd_idx + 2)
         || (cmd.starts_with('i') && cmd.contains('='));
     if data {
         DATA_STDOUT_DEPTH.with(|d| d.set(d.get() + 1));
@@ -294,8 +303,10 @@ impl MessageControlGuard {
             0
         };
         QUIET_LEVEL.store(quiet, std::sync::atomic::Ordering::Relaxed);
+        // A value, not a presence: an explicit off in the
+        // snapshot is off in the operation too.
         IERR_STDERR.store(
-            env::var("RUSTAR_IERR_STDERR").is_ok(),
+            ierr_env_enabled(),
             std::sync::atomic::Ordering::Relaxed,
         );
         guard
@@ -793,6 +804,21 @@ pub(crate) fn scrub_operation_env(
     cmd
 }
 
+/// Fold fullwidth ASCII and drop zero-width marks, so an
+/// encoded spelling of a name judges as the name it spells.
+pub(crate) fn fold_secret_spelling(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\u{200b}'..='\u{200d}' | '\u{feff}' => None,
+            '\u{ff01}'..='\u{ff5e}' => {
+                char::from_u32(c as u32 - 0xfee0)
+            }
+            '\u{3000}' => Some(' '),
+            _ => Some(c),
+        })
+        .collect()
+}
+
 /// The one secret-name judgment, shared by the ambient
 /// child-environment scrub and the SFX script expansion
 /// check in both stubs: a name one path treats as secret
@@ -809,6 +835,7 @@ pub(crate) fn scrub_operation_env(
 /// not a credential, and is excepted by its exact name
 /// while session identifiers and cookies are secrets.
 fn secret_env_name(name: &str) -> bool {
+    let name = &fold_secret_spelling(name);
     let normalized: String = name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -840,6 +867,10 @@ fn secret_env_name(name: &str) -> bool {
             "BACKUPCODE", "VERIFICATIONCODE", "SECURITYCODE",
             "ACTIVATIONCODE", "CREDITCARD", "CARDNUMBER",
             "BANKACCOUNT", "ROUTINGNUMBER", "AUTHORIZATION",
+            "SSHKEY", "GPGKEY", "PGPKEY", "LICENSEKEY",
+            "PRODUCTKEY", "ACTIVATIONKEY", "RECOVERYKEY",
+            "BACKUPKEY", "CLIENTKEY", "CERTKEY", "AESKEY",
+            "RSAKEY", "AUTHCODE",
         ]
         .iter()
         .any(|marker| normalized.contains(marker))
@@ -888,19 +919,22 @@ fn secret_env_name(name: &str) -> bool {
         return true;
     }
     tokens.iter().any(|token| {
-        // A numbered secret is the same secret: PASS1,
-        // KEY2 and OTP2 judge as their word.
+        // A numbered or plural secret is the same secret:
+        // PASS1, KEY2, KEYS and VAULTS judge as their word.
         let word = token.trim_end_matches(|c: char| c.is_ascii_digit());
-        matches!(
-            word,
-            "PASS" | "PWD" | "KEY" | "AUTH" | "PRIVATE" | "CERT"
-                | "JWT" | "OTP" | "TOTP" | "HOTP" | "MFA" | "PIN"
-                | "DSN" | "SALT" | "VAULT" | "OAUTH" | "PGP"
-                | "GPG" | "PEM" | "CVV" | "CVC" | "SSN" | "IBAN"
-                | "MASTER" | "SIGNATURE" | "PAT" | "HMAC"
-                | "SEED" | "SIGNING" | "ENCRYPTION"
-                | "KUBECONFIG" | "NETRC"
-        ) || token == "2FA"
+        let singular = word.strip_suffix('S').unwrap_or(word);
+        [word, singular].iter().any(|word| {
+            matches!(
+                *word,
+                "PASS" | "PWD" | "KEY" | "AUTH" | "PRIVATE" | "CERT"
+                    | "JWT" | "OTP" | "TOTP" | "HOTP" | "MFA" | "PIN"
+                    | "DSN" | "SALT" | "VAULT" | "OAUTH" | "PGP"
+                    | "GPG" | "PEM" | "CVV" | "CVC" | "SSN" | "IBAN"
+                    | "MASTER" | "SIGNATURE" | "PAT" | "HMAC"
+                    | "SEED" | "SIGNING" | "ENCRYPTION"
+                    | "KUBECONFIG" | "NETRC"
+            )
+        }) || token == "2FA"
     })
 }
 
@@ -929,32 +963,127 @@ fn held_credential_values() -> Vec<Vec<u8>> {
         held.push(value.into_bytes());
     }
     for (key, value) in env::vars_os() {
-        let upper = key.to_string_lossy().to_ascii_uppercase();
-        if CREDENTIAL_ENV_VARS.contains(&upper.as_str()) {
+        // Any spelling of a credential carrier name (case,
+        // separators, fullwidth) names the same carrier.
+        let normalized: String = fold_secret_spelling(
+            &key.to_string_lossy(),
+        )
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+        if CREDENTIAL_ENV_VARS.iter().any(|known| {
+            known
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+                == normalized
+        }) {
             let bytes = os_bytes(&value);
             if !bytes.is_empty() {
                 held.push(bytes);
             }
         }
     }
-    if let Some(raw) = env::var_os("RARINISWITCHES") {
+    for (key, raw) in env::vars_os() {
+        let normalized: String = fold_secret_spelling(
+            &key.to_string_lossy(),
+        )
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+        if normalized != "RARINISWITCHES" {
+            continue;
+        }
         let ini = decode_raw_name(&os_bytes(&raw));
-        for token in split_ini_switches(&ini) {
-            let secret = token
+        let tokens = split_ini_switches(&ini);
+        for (index, token) in tokens.iter().enumerate() {
+            let attached = token
                 .strip_prefix("-hp")
+                .map(|pw| pw.strip_prefix('=').unwrap_or(pw))
                 .filter(|pw| !pw.is_empty())
                 .or_else(|| {
                     (!token.starts_with("-pm"))
                         .then(|| token.strip_prefix("-p"))
                         .flatten()
+                        .map(|pw| pw.strip_prefix('=').unwrap_or(pw))
                         .filter(|pw| !pw.is_empty())
                 });
-            if let Some(secret) = secret {
+            // The spaced form carries its password in the
+            // next token, which alone looks like a word.
+            let spaced = matches!(token.as_str(), "-p" | "-hp")
+                .then(|| tokens.get(index + 1))
+                .flatten()
+                .filter(|next| !next.starts_with('-'))
+                .map(String::as_str);
+            if let Some(secret) = attached.or(spaced) {
                 held.push(secret.as_bytes().to_vec());
             }
         }
     }
     held
+}
+
+/// True when `text` carries a held credential: the value
+/// itself, the value embedded in a longer string, a whole
+/// path or assignment component equal to a short value, or
+/// an encoded spelling (percent, entity, unicode escape,
+/// bundle backslash escape, fullwidth) of any of those.
+/// Containment of a value under four bytes is judged by
+/// component only, so a one-letter password does not make
+/// every path a secret.
+fn held_in_text(text: &str, held: &[Vec<u8>]) -> bool {
+    if text.is_empty() || held.is_empty() {
+        return false;
+    }
+    let decoded = decoded_secret_text(text);
+    held.iter().any(|held| {
+        let held = decode_raw_name(held);
+        if held.is_empty() {
+            return false;
+        }
+        if text == held || decoded == held {
+            return true;
+        }
+        if held.len() >= 4
+            && (text.contains(held.as_str())
+                || decoded.contains(held.as_str()))
+        {
+            return true;
+        }
+        [&text, &decoded.as_str()].iter().any(|form| {
+            form.split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '/' | '\\' | ':' | ';' | ',' | '=' | '"'
+                            | '\'' | '[' | ']' | '(' | ')' | '{'
+                            | '}' | '<' | '>' | '|' | '#' | '?'
+                            | '&' | '@'
+                    )
+            })
+            .any(|part| {
+                part == held
+                    || part
+                        .trim_matches(['.', '-', '_'])
+                        == held
+            })
+        })
+    })
+}
+
+/// Byte form, for snapshot contents: the decoded text
+/// judgment plus a raw containment check, so a credential
+/// in a UTF-16 config or a legacy-encoded list entry is
+/// judged as the text it decodes to.
+fn held_in_bytes(bytes: &[u8], held: &[Vec<u8>]) -> bool {
+    held.iter().any(|held| {
+        held.len() >= 4
+            && bytes
+                .windows(held.len())
+                .any(|window| window == held.as_slice())
+    }) || held_in_text(&decode_config_text(bytes), held)
 }
 
 /// Ambient environment keys present in this process that
@@ -977,13 +1106,8 @@ fn ambient_secret_env_keys() -> Vec<std::ffi::OsString> {
             if bytes.is_empty() {
                 return false;
             }
-            held.iter().any(|held| {
-                held == &bytes
-                    || (held.len() >= 4
-                        && bytes
-                            .windows(held.len())
-                            .any(|w| w == held.as_slice()))
-            }) || value_carries_secret(&decode_raw_name(&bytes))
+            held_in_bytes(&bytes, &held)
+                || value_carries_secret(&decode_raw_name(&bytes))
         })
         .map(|(key, _)| key)
         .collect()
@@ -1020,16 +1144,63 @@ pub(crate) fn scrub_external_env(
     cmd
 }
 
+/// Remove ambient secret variables from a relaunched copy
+/// of this program. The copy starts without the held
+/// credential store, so an alias variable carrying the
+/// master password would be an innocuous name with an
+/// unrecognised value there, free to reach its Setup
+/// child; it must not travel. Config and vault locations
+/// stay, so the copy opens the same settings. With
+/// `keep_operation`, this program's own operation
+/// variables stay too: a background child runs the same
+/// operation and reads them as its defaults.
+pub(crate) fn scrub_ambient_secret_env(
+    cmd: &mut std::process::Command,
+    keep_operation: bool,
+) -> &mut std::process::Command {
+    let held = held_credential_values();
+    for key in ambient_secret_env_keys() {
+        let upper = key.to_string_lossy().to_ascii_uppercase();
+        if matches!(upper.as_str(), "RUSTAR_CONFIG" | "RUSTAR_VAULT") {
+            continue;
+        }
+        // Operation variables stay for a same-operation
+        // child, unless the value itself carries a held
+        // credential under an own-prefix alias name.
+        let carries_held = !matches!(
+            upper.as_str(),
+            "RUSTAR_PASSWORD" | "RARINISWITCHES"
+        ) && env::var_os(&key).is_some_and(|value| {
+            held_in_bytes(&os_bytes(&value), &held)
+        });
+        if keep_operation
+            && !carries_held
+            && (upper.starts_with("RUSTAR_")
+                || upper.starts_with("RUSTRAR_")
+                || upper.starts_with("RARINI"))
+        {
+            continue;
+        }
+        cmd.env_remove(&key);
+    }
+    cmd
+}
+
 /// Environment keys present in this process under this
 /// program's own prefixes, whatever their spelling.
 fn own_env_keys_present() -> Vec<std::ffi::OsString> {
     env::vars_os()
         .map(|(key, _)| key)
         .filter(|key| {
-            let upper = key.to_string_lossy().to_ascii_uppercase();
-            upper.starts_with("RUSTAR_")
-                || upper.starts_with("RUSTRAR_")
-                || upper.starts_with("RARINI")
+            let normalized: String =
+                fold_secret_spelling(&key.to_string_lossy())
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_uppercase())
+                    .collect();
+            normalized.starts_with("RUSTAR")
+                || normalized.starts_with("RUSTRAR")
+                || normalized.starts_with("RARINI")
         })
         .collect()
 }
@@ -1453,10 +1624,11 @@ fn switch_list_carries_secret(switches: &[String]) -> bool {
 /// become underscores, and the result is lower-case, so
 /// respelling a key cannot slip its value past.
 fn normalized_secret_key(key: &str) -> String {
-    let chars: Vec<char> = key.chars().collect();
+    let folded = fold_secret_spelling(key);
+    let chars: Vec<char> = folded.chars().collect();
     let mut out = String::new();
     for (i, c) in chars.iter().enumerate() {
-        if *c == '-' {
+        if matches!(c, '-' | '.' | '/') {
             out.push('_');
             continue;
         }
@@ -1484,10 +1656,21 @@ fn secret_bearing_key(key: &str) -> bool {
     let normalized = normalized_secret_key(key);
     // Numbered, plural, and value-suffixed spellings name
     // the same credential: password1, passwords, and
-    // master_password_value are judged as their base key.
-    let base = normalized.trim_end_matches(|c: char| c.is_ascii_digit());
-    let base = base.strip_suffix("_value").unwrap_or(base);
-    let base = base.trim_end_matches(|c: char| c.is_ascii_digit());
+    // master_password_value are judged as their base key,
+    // in any combination (password_values2, tokens_value).
+    let mut base = normalized.as_str();
+    loop {
+        let trimmed =
+            base.trim_end_matches(|c: char| c.is_ascii_digit());
+        let trimmed = trimmed
+            .strip_suffix("_values")
+            .or_else(|| trimmed.strip_suffix("_value"))
+            .unwrap_or(trimmed);
+        if trimmed == base {
+            break;
+        }
+        base = trimmed;
+    }
     secret_bearing_key_exact(base)
         || base
             .strip_suffix('s')
@@ -1666,24 +1849,96 @@ fn value_carries_secret(text: &str) -> bool {
     secret_text_carries_secret(text, false)
 }
 
-fn secret_text_carries_secret(text: &str, strict_switches: bool) -> bool {
-    // A URL-encoded separator is still a separator:
-    // `token%3Dvalue` assigns the token it names, and a
-    // doubly encoded one (`token%253Dvalue`) assigns it
-    // just the same once the outer layer is read.
-    let mut decoded = text.to_string();
-    for _ in 0..2 {
-        decoded = decoded
-            .replace("%3D", "=")
-            .replace("%3d", "=")
-            .replace("%3A", ":")
-            .replace("%3a", ":")
-            .replace("%26", "&")
-            .replace("%3F", "?")
-            .replace("%3f", "?")
-            .replace("%23", "#")
-            .replace("%25", "%");
+/// Text with encoded spellings read back: percent
+/// encoding (repeated, so a doubly encoded separator or
+/// key letter still assigns), HTML entities, unicode
+/// escapes, bundle backslash escapes (`pass\word`,
+/// `master\_password`), and fullwidth forms. An encoded
+/// credential assignment is the assignment it encodes.
+fn decoded_secret_text(text: &str) -> String {
+    let mut decoded = fold_secret_spelling(text);
+    for _ in 0..3 {
+        let mut out = String::with_capacity(decoded.len());
+        let bytes = decoded.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            // Percent encoding of an ASCII byte.
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit()
+            {
+                let value = u8::from_str_radix(
+                    &decoded[i + 1..i + 3],
+                    16,
+                )
+                .unwrap_or(0);
+                if value < 0x80 {
+                    out.push(value as char);
+                    i += 3;
+                    continue;
+                }
+            }
+            // Unicode escape.
+            if decoded[i..].starts_with("\\u")
+                && i + 5 < bytes.len()
+                && bytes[i + 2..i + 6]
+                    .iter()
+                    .all(|b| b.is_ascii_hexdigit())
+            {
+                if let Some(c) = u32::from_str_radix(
+                    &decoded[i + 2..i + 6],
+                    16,
+                )
+                .ok()
+                .and_then(char::from_u32)
+                {
+                    out.push(c);
+                    i += 6;
+                    continue;
+                }
+            }
+            // Bundle and quoted-string backslash escape:
+            // the escaped character is the character.
+            if bytes[i] == b'\\'
+                && i + 1 < bytes.len()
+                && bytes[i + 1] != b'\\'
+            {
+                let next = decoded[i + 1..].chars().next().unwrap();
+                out.push(match next {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    's' => ' ',
+                    other => other,
+                });
+                i += 1 + next.len_utf8();
+                continue;
+            }
+            let c = decoded[i..].chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
+        }
+        let out = out
+            .replace("&#61;", "=")
+            .replace("&#x3d;", "=")
+            .replace("&#X3D;", "=")
+            .replace("&equals;", "=")
+            .replace("&#58;", ":")
+            .replace("&#x3a;", ":")
+            .replace("&#X3A;", ":")
+            .replace("&colon;", ":")
+            .replace("&amp;", "&");
+        if out == decoded {
+            break;
+        }
+        decoded = out;
     }
+    decoded
+}
+
+fn secret_text_carries_secret(text: &str, strict_switches: bool) -> bool {
+    let decoded = decoded_secret_text(text);
     let text = decoded.as_str();
     if strict_switches {
         let tokens: Vec<String> = text
@@ -1933,7 +2188,7 @@ fn secret_text_carries_secret(text: &str, strict_switches: bool) -> bool {
         let start = i;
         while i < bytes.len()
             && (bytes[i].is_ascii_alphanumeric()
-                || matches!(bytes[i], b'_' | b'-'))
+                || matches!(bytes[i], b'_' | b'-' | b'.'))
         {
             i += 1;
         }
@@ -1947,15 +2202,23 @@ fn secret_text_carries_secret(text: &str, strict_switches: bool) -> bool {
         }
         let long_option = start >= 2 && &text[start - 2..start] == "--";
         let mut j = i;
-        // A quoted key (`"accessToken": value`) closes its
-        // quote before the separator.
+        // A quoted or bracketed key (`"accessToken": value`,
+        // `[token]=value`, `token[]=value`) closes before
+        // the separator.
         while j < bytes.len()
-            && matches!(bytes[j], b' ' | b'\t' | b'"' | b'\'')
+            && matches!(
+                bytes[j],
+                b' ' | b'\t' | b'"' | b'\'' | b']' | b'}' | b'['
+            )
         {
             j += 1;
         }
         let assigned = if j < bytes.len() && matches!(bytes[j], b'=' | b':') {
             j += 1;
+            // A fat-arrow assignment separates the same way.
+            if bytes[j - 1] == b'=' && j < bytes.len() && bytes[j] == b'>' {
+                j += 1;
+            }
             true
         } else {
             long_option && j > i
@@ -3295,6 +3558,9 @@ struct ElevationEnv {
     /// vault is encrypted at rest, so its digest verifies
     /// the ciphertext, not a password.
     vault_snapshot: Option<String>,
+    /// The vault file carries a held credential in plain
+    /// form, so its snapshot digest would verify it.
+    vault_secret: bool,
     /// A resolved config or vault path that cannot travel
     /// in a command line without mangling (non-UTF-8), or
     /// a config that cannot be read to snapshot it.
@@ -3361,7 +3627,14 @@ fn elevation_env() -> ElevationEnv {
             }
             Ok(bytes) => {
                 let text = decode_config_text(&bytes);
-                let secret = config_text_carries_secret(&text);
+                // A held credential under an innocuous key
+                // is still the secret: the snapshot digest
+                // would verify guesses of it offline.
+                let secret = config_text_carries_secret(&text)
+                    || held_in_bytes(
+                        &bytes,
+                        &held_credential_values(),
+                    );
                 let default_profile =
                     load_settings_text(&text).default_profile;
                 let default_profile = (!default_profile.is_empty())
@@ -3386,20 +3659,26 @@ fn elevation_env() -> ElevationEnv {
     // The capped read itself is the size check, so a file
     // growing between a metadata check and the read
     // cannot slip past the bound.
-    let (vault_snapshot, vault_unreadable) =
+    let (vault_snapshot, vault_unreadable, vault_secret) =
         match read_capped_path(&vault_file, 16 * 1024 * 1024) {
-            Ok(bytes) if bytes.len() > 16 * 1024 * 1024 => (None, true),
-            Ok(bytes) => match file_snapshot_token(Some(&bytes)) {
-                Ok(token) => (Some(token), false),
-                Err(_) => (None, true),
-            },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                match file_snapshot_token(None) {
-                    Ok(token) => (Some(token), false),
-                    Err(_) => (None, true),
+            Ok(bytes) if bytes.len() > 16 * 1024 * 1024 => {
+                (None, true, false)
+            }
+            Ok(bytes) => {
+                let secret =
+                    held_in_bytes(&bytes, &held_credential_values());
+                match file_snapshot_token(Some(&bytes)) {
+                    Ok(token) => (Some(token), false, secret),
+                    Err(_) => (None, true, secret),
                 }
             }
-            Err(_) => (None, true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match file_snapshot_token(None) {
+                    Ok(token) => (Some(token), false, false),
+                    Err(_) => (None, true, false),
+                }
+            }
+            Err(_) => (None, true, false),
         };
     ElevationEnv {
         config,
@@ -3407,6 +3686,7 @@ fn elevation_env() -> ElevationEnv {
         config_secret,
         vault,
         vault_snapshot,
+        vault_secret,
         location_uncarryable: config_uncarryable
             || vault_uncarryable
             || config_unreadable
@@ -3482,6 +3762,25 @@ fn elevation_credential_refusal(
     if carried.config_secret {
         return Some(
             "the config file carries a secret, so it cannot be carried into an elevated relaunch without exposing a verifier for it in the elevated command line; re-run elevated"
+                .to_string(),
+        );
+    }
+    if carried.vault_secret {
+        return Some(
+            "the password vault carries a secret in plain form, so it cannot be carried into an elevated relaunch without exposing a verifier for it in the elevated command line; re-run elevated"
+                .to_string(),
+        );
+    }
+    // An ini switch carrying a held credential under an
+    // innocuous switch name travels either visibly in the
+    // elevated command line or as a snapshot verifier.
+    if ini
+        .switches
+        .iter()
+        .any(|switch| held_in_text(switch, &held_credential_values()))
+    {
+        return Some(
+            "an ini switch carries a secret, so it cannot be carried into an elevated relaunch without exposing it or a verifier for it in the elevated command line; re-run elevated"
                 .to_string(),
         );
     }
@@ -3591,6 +3890,18 @@ fn list_snapshot_args_from(
             }
             continue;
         }
+        // The snapshot digest is a verifier for whatever
+        // the list names: a secret-shaped entry or a held
+        // credential as an entry name refuses instead of
+        // travelling as that verifier.
+        if held_in_bytes(bytes, &held_credential_values())
+            || config_text_carries_secret(&decode_config_text(bytes))
+        {
+            return Err(
+                "a list file carries a secret, so it cannot be carried into an elevated relaunch without exposing a verifier for it in the elevated command line; re-run elevated"
+                    .to_string(),
+            );
+        }
         seen.push((path, bytes));
         let token = file_snapshot_token(Some(bytes))?;
         out.push(format!("{LIST_FILE_ARG_PREFIX}{token}|{path}"));
@@ -3631,7 +3942,9 @@ fn profile_snapshot_arg(
             ));
         }
         Ok(bytes) => {
-            if config_text_carries_secret(&decode_config_text(&bytes)) {
+            if config_text_carries_secret(&decode_config_text(&bytes))
+                || held_in_bytes(&bytes, &held_credential_values())
+            {
                 return Err(format!(
                     "profile {name:?} carries a secret, so it cannot be carried into an elevated relaunch without exposing a verifier for it in the elevated command line; re-run elevated"
                 ));
@@ -4057,7 +4370,9 @@ fn elevation_params_with_ini(
             // The value judgment, not the config one: a
             // work folder under `C:\my-project` is a path,
             // not a password switch.
-            if value_carries_secret(value) {
+            if value_carries_secret(value)
+                || held_in_text(value, &held_credential_values())
+            {
                 return Err(
                     "an ambient operation variable carries a secret, so it cannot be carried into an elevated relaunch without exposing it in the elevated command line; re-run elevated"
                         .to_string(),
@@ -4223,6 +4538,35 @@ fn elevation_params_with_ini(
     }
     if let Some(dest_arg) = stub_dest_arg {
         out.push(dest_arg);
+    }
+    // Carried references (config, vault, list, profile,
+    // ini, ambient, stub destination) were not in the
+    // original command line: a held credential in one of
+    // their paths or values would be a new exposure there.
+    // The original arguments already travelled as given.
+    {
+        let held = held_credential_values();
+        let carried_prefixes = [
+            INI_FILE_ARG_PREFIX,
+            INI_SWITCH_ARG_PREFIX,
+            ENV_CONFIG_ARG_PREFIX,
+            ENV_VAULT_ARG_PREFIX,
+            ENV_OP_ARG_PREFIX,
+            LIST_FILE_ARG_PREFIX,
+            PROFILE_FILE_ARG_PREFIX,
+        ];
+        if out.iter().any(|arg| {
+            (carried_prefixes
+                .iter()
+                .any(|prefix| arg.starts_with(prefix))
+                || (sfx_stub && arg.starts_with("-d")))
+                && held_in_text(arg, &held)
+        }) {
+            return Err(
+                "a carried reference carries a secret, so it cannot be carried into an elevated relaunch without exposing it in the elevated command line; re-run elevated"
+                    .to_string(),
+            );
+        }
     }
     // The whole parameter string must fit a Windows
     // command line, snapshot references and ini switches
@@ -5006,7 +5350,7 @@ fn mask_log_args(args: &[String]) -> Vec<String> {
 /// switch) is masked whole, and line breaks flatten so
 /// one operation stays one line. Ordinary paths and
 /// messages pass through unchanged.
-fn mask_secret_text(text: &str) -> String {
+pub(crate) fn mask_secret_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     // A held credential echoed bare, under no secret
     // name at all, is still the secret.
@@ -5043,12 +5387,7 @@ fn mask_secret_text(text: &str) -> String {
             mask_next = true;
             out.push_str(word);
         } else if value_carries_secret(word)
-            || held.iter().any(|held| {
-                let held = decode_raw_name(held);
-                !held.is_empty()
-                    && (held == word
-                        || (held.len() >= 4 && word.contains(&held)))
-            })
+            || held_in_text(word, &held)
         {
             out.push_str("***");
         } else {
@@ -5299,21 +5638,23 @@ fn main() -> ExitCode {
                     .map(|(_, a)| a.clone()),
             );
         match env::current_exe().and_then(|exe| {
-            std::process::Command::new(exe)
-                .args(&child_args)
-                .env("RUSTAR_IBCK_CHILD", "1")
-                // The background child runs this same
-                // operation, so the operation password and
-                // ini switches travel with it; master and
-                // saved-password credentials never do (-pm
-                // is refused with -ibck above). They were
-                // already moved out of the environment at
-                // startup; removing them here keeps that
-                // true even if a caller re-set one.
-                .env_remove("RUSTAR_MASTER_PASSWORD")
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(&child_args).env("RUSTAR_IBCK_CHILD", "1");
+            // The background child runs this same
+            // operation, so the operation password and
+            // ini switches travel with it; master and
+            // saved-password credentials never do (-pm
+            // is refused with -ibck above). They were
+            // already moved out of the environment at
+            // startup; removing them here keeps that
+            // true even if a caller re-set one. An
+            // innocuous alias variable carrying one goes
+            // too, while the operation variables stay.
+            cmd.env_remove("RUSTAR_MASTER_PASSWORD")
                 .env_remove("RUSTAR_NEW_MASTER_PASSWORD")
-                .env_remove("RUSTAR_SAVED_PASSWORD")
-                .stdin(std::process::Stdio::null())
+                .env_remove("RUSTAR_SAVED_PASSWORD");
+            scrub_ambient_secret_env(&mut cmd, true);
+            cmd.stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
@@ -5982,9 +6323,21 @@ fn scrub_env_password() {
     // var_os, not var: a non-UTF-8 password value is still
     // a password. Reading it with var() would both drop it
     // (an archive then created unencrypted) and leave it in
-    // the environment for child processes to inherit.
-    if let Some(raw) = env::var_os("RUSTAR_PASSWORD") {
-        let pw = decode_raw_name(&os_bytes(&raw));
+    // the environment for child processes to inherit. Any
+    // spelling of the carrier name names the same carrier.
+    let present: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+        env::vars_os().collect();
+    for (name, raw) in &present {
+        let normalized: String =
+            fold_secret_spelling(&name.to_string_lossy())
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_uppercase())
+                .collect();
+        if normalized != "RUSTARPASSWORD" {
+            continue;
+        }
+        let pw = decode_raw_name(&os_bytes(raw));
         if !pw.is_empty() {
             if let Ok(mut store) = PASSWORD_STORE.lock() {
                 if store.is_none() {
@@ -5992,7 +6345,7 @@ fn scrub_env_password() {
                 }
             }
         }
-        env::remove_var("RUSTAR_PASSWORD");
+        env::remove_var(name);
     }
 }
 
@@ -24413,13 +24766,12 @@ fn sfx_value_is_credential(value: &str) -> bool {
     if value_carries_secret(value) {
         return true;
     }
-    held_credential_values().iter().any(|held| {
-        let held = decode_raw_name(held);
-        !held.is_empty()
-            && (held == value
-                || (held.len() >= 4 && value.contains(held.as_str()))
-                || (value.len() >= 4 && held.contains(value)))
-    })
+    let held = held_credential_values();
+    held_in_text(value, &held)
+        || held.iter().any(|held| {
+            let held = decode_raw_name(held);
+            value.len() >= 4 && held.contains(value)
+        })
 }
 
 /// Expand %VAR% environment references in SFX script values
@@ -25335,6 +25687,105 @@ fn exe_has_sfx_payload() -> Option<PathBuf> {
     .then_some(exe)
 }
 
+/// Resolve a Setup program without a search path: an
+/// explicit drive, UNC, or absolute form names its own
+/// location; a relative form must name a file inside the
+/// extraction destination (canonical, so a link or a
+/// parent component cannot redirect it outside), with the
+/// classic extensionless form naming the `.exe` beside
+/// it. A plain name absent from the destination may name
+/// a system program in the system directory only. The
+/// working directory and the search path never decide
+/// which program runs, and a drive-relative or rooted
+/// form, whose drive the working directory would supply,
+/// refuses.
+fn resolve_setup_program(
+    program: &str,
+    dest: &Path,
+) -> io::Result<PathBuf> {
+    if program.is_empty() {
+        return Err(bad("SFX Setup command is empty"));
+    }
+    if is_drive_path(program) {
+        if is_drive_relative(program) {
+            return Err(bad(
+                "SFX Setup program is a drive-relative path; use a full path or a program in the destination",
+            ));
+        }
+        return Ok(PathBuf::from(program));
+    }
+    if program.starts_with("\\\\") || program.starts_with("//") {
+        return Ok(PathBuf::from(program));
+    }
+    if program.starts_with(['\\', '/']) {
+        return Err(bad(
+            "SFX Setup program is a rooted path without a drive; use a full path or a program in the destination",
+        ));
+    }
+    if Path::new(program).is_absolute() {
+        return Ok(PathBuf::from(program));
+    }
+    if program.contains(':') {
+        return Err(bad(
+            "SFX Setup program names an alternate stream or a drive form that cannot be resolved safely",
+        ));
+    }
+    let mut candidates = vec![dest.join(program)];
+    if Path::new(program).extension().is_none() {
+        candidates.push(dest.join(format!("{program}.exe")));
+    }
+    for candidate in &candidates {
+        if candidate.is_file() {
+            return canonical_inside(dest, candidate).ok_or_else(|| {
+                bad(
+                    "SFX Setup program resolves outside the destination; refusing to run it",
+                )
+            });
+        }
+    }
+    // A plain system program name (the installer form
+    // naming the system installer) resolves in the system
+    // directory only, never through a search path an
+    // earlier entry could plant a program in.
+    if !program.contains(['/', '\\']) {
+        let mut system_dirs: Vec<PathBuf> = Vec::new();
+        #[cfg(windows)]
+        {
+            for key in ["SystemRoot", "WINDIR"] {
+                if let Some(root) = env::var_os(key) {
+                    let root = PathBuf::from(root);
+                    if root.is_absolute() {
+                        system_dirs.push(root.join("System32"));
+                    }
+                }
+            }
+            if system_dirs.is_empty() {
+                system_dirs.push(PathBuf::from("C:\\Windows\\System32"));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            system_dirs.push(PathBuf::from("/usr/bin"));
+            system_dirs.push(PathBuf::from("/bin"));
+        }
+        for dir in system_dirs {
+            let mut names = vec![program.to_string()];
+            if Path::new(program).extension().is_none() {
+                names.push(format!("{program}.exe"));
+            }
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    Err(bad(
+        "SFX Setup program was not found in the destination; refusing to search for it elsewhere",
+    ))
+}
+
 /// Run this executable as an SFX stub: read the script from the
 /// payload comment (ZIP or RAR), show the license/dialog (GUI on
 /// Windows, console elsewhere; Silent= skips all prompts),
@@ -25622,30 +26073,21 @@ fn run_sfx_stub_inner(exe: &Path, opts: &SfxOptions) -> io::Result<()> {
             // during extraction; prove the payload end
             // again before any of it runs.
             ensure_sfx_setup_payload_proven(exe)?;
+            // The script text, not the expanded form:
+            // expanded values belong to this machine's
+            // environment, not to the console or a log. A
+            // script literal can itself embed a credential,
+            // so the printed form is masked either way.
+            let shown_setup = mask_secret_text(script_setup);
             if opts.silent_level != 1 {
-                // The script text, not the expanded form:
-                // expanded values belong to this machine's
-                // environment, not to the console or a log.
-                println!("Running setup: {script_setup}");
+                println!("Running setup: {shown_setup}");
             }
             let parts = sfx_setup_parts_expanded(script_setup);
             let Some((program, args)) = parts.split_first() else {
                 return Err(bad("SFX Setup command is empty"));
             };
-            // A plain relative program name resolves inside
-            // the destination first (the classic
-            // Setup=app.exe form). A drive or absolute form
-            // names its own location and is never joined
-            // onto the destination.
-            let in_dest = dest.join(program);
-            let program_path = if !is_drive_path(program)
-                && !Path::new(program).is_absolute()
-                && in_dest.is_file()
-            {
-                in_dest
-            } else {
-                PathBuf::from(program)
-            };
+            let program_path =
+                resolve_setup_program(program, &dest)?;
             SFX_SETUP_ATTEMPTED
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             // Setup is another program: it inherits none of
@@ -25656,10 +26098,10 @@ fn run_sfx_stub_inner(exe: &Path, opts: &SfxOptions) -> io::Result<()> {
                 .args(args)
                 .current_dir(&dest)
                 .status()
-                .map_err(|e| bad(&format!("SFX Setup {script_setup}: {e}")))?;
+                .map_err(|e| bad(&format!("SFX Setup {shown_setup}: {e}")))?;
             if !status.success() {
                 return Err(bad(&format!(
-                    "SFX Setup {script_setup} exited with {status}"
+                    "SFX Setup {shown_setup} exited with {status}"
                 )));
             }
         }
@@ -62648,6 +63090,182 @@ mod tests {
             "extra".into(),
         ])
         .is_err());
+    }
+
+    #[test]
+    fn alias_spellings_held_values_and_setup_confinement() {
+        let _lock = env_lock();
+        // Encoded, plural, and separator spellings of a
+        // secret name judge as the name they spell.
+        for name in [
+            "\u{ff30}\u{ff21}\u{ff33}\u{ff33}\u{ff37}\u{ff2f}\u{ff32}\u{ff24}",
+            "SSH_KEYS",
+            "VAULTS",
+            "SSHKEY",
+            "EXAMPLE-MASTER-PASSWORD",
+            "session.id",
+        ] {
+            assert!(secret_env_name(name), "{name}");
+        }
+        for name in ["COMPASS", "KEYBOARD_LAYOUT", "AUTHOR"] {
+            assert!(!secret_env_name(name), "{name}");
+        }
+        // Numbered, plural, value-suffixed, dotted,
+        // bracketed, fat-arrow, encoded, entity, unicode
+        // escape, bundle-escaped, and fullwidth credential
+        // assignments all carry a secret; flags and counts
+        // do not.
+        for text in [
+            "masterPasswordValue = hunter2\n",
+            "password_values2 = hunter2\n",
+            "tokens_value = hunter2\n",
+            "master.password = hunter2\n",
+            "[token] = hunter2\n",
+            "token[] = hunter2\n",
+            "token => hunter2\n",
+            "tok%65n = hunter2\n",
+            "token%25253Dhunter2\n",
+            "token&#61;hunter2\n",
+            "token\\u003dhunter2\n",
+            "pass\\word = hunter2\n",
+            "master\\_password = hunter2\n",
+            "\u{ff54}\u{ff4f}\u{ff4b}\u{ff45}\u{ff4e}\u{ff1d}hunter2\n",
+            "session = hunter2\n",
+            "databaseUrl = hunter2\n",
+            "licenseKey = hunter2\n",
+            "x = \"https://example.invalid/?x-amz-signature=abc123\"\n",
+            "x = \"https://example.invalid/?key=abc123\"\n",
+            "Authorization: Bearer: abc123\n",
+            "-----BEGIN RSA PRIVATE KEY-----\nabc\n",
+            "note = ghp_abcdefgh12345678\n",
+            "note = AKIAIOSFODNN7EXAMPLE\n",
+        ] {
+            assert!(config_text_carries_secret(text), "{text}");
+        }
+        for text in [
+            "has_password = true\n",
+            "token_count = 5\n",
+            "password_manager = vault\n",
+            "sort_key = name\n",
+            "custom = \"https://user@example.invalid/x\"\n",
+        ] {
+            assert!(!config_text_carries_secret(text), "{text}");
+        }
+        // A carrier under an alias spelling is taken into
+        // the store and leaves the environment.
+        env::set_var("RUSTAR-MASTER-PASSWORD", "alias-master-42");
+        passwords::scrub_credential_env();
+        assert!(env::var_os("RUSTAR-MASTER-PASSWORD").is_none());
+        assert!(passwords::held_credential_values()
+            .iter()
+            .any(|value| value == "alias-master-42"));
+        // The held value is spotted embedded, as a whole
+        // component, percent-encoded, and in UTF-16 bytes;
+        // a short held value matches components only.
+        let held = vec![b"alias-master-42".to_vec()];
+        assert!(held_in_text("prefix alias-master-42 suffix", &held));
+        assert!(held_in_text("alias%2Dmaster%2D42", &held));
+        let utf16: Vec<u8> = "note=alias-master-42"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        assert!(held_in_bytes(&utf16, &held));
+        let short = vec![b"abc".to_vec()];
+        assert!(held_in_text("folder/abc/file", &short));
+        assert!(!held_in_text("folder/xabcx/file", &short));
+        // An innocuous alias carrying the master password
+        // is scrubbed from a relaunched copy, while the
+        // config location stays.
+        env::set_var("EXAMPLE_ALIAS_X", "alias-master-42");
+        env::set_var("RUSTAR_CONFIG", "/tmp/example-config");
+        let mut relaunched = std::process::Command::new("true");
+        scrub_ambient_secret_env(&mut relaunched, false);
+        assert!(relaunched.get_envs().any(|(key, value)| {
+            key.to_string_lossy() == "EXAMPLE_ALIAS_X"
+                && value.is_none()
+        }));
+        assert!(!relaunched.get_envs().any(|(key, value)| {
+            key.to_string_lossy() == "RUSTAR_CONFIG"
+                && value.is_none()
+        }));
+        env::remove_var("EXAMPLE_ALIAS_X");
+        env::remove_var("RUSTAR_CONFIG");
+        // Setup resolution: destination programs (plain,
+        // extensionless, in a subfolder) resolve inside;
+        // escapes, drive-relative, rooted, stream, and
+        // absent plain names refuse instead of searching.
+        let dir = unique_temp_dir("rustrar-setup-test").unwrap();
+        let dest = dir.join("dest");
+        fs::create_dir_all(dest.join("sub")).unwrap();
+        fs::write(dest.join("setup.exe"), b"x").unwrap();
+        fs::write(dest.join("sub").join("tool.exe"), b"x").unwrap();
+        fs::write(dir.join("evil.exe"), b"x").unwrap();
+        assert!(resolve_setup_program("setup.exe", &dest).is_ok());
+        assert!(resolve_setup_program("setup", &dest).is_ok());
+        assert!(resolve_setup_program("sub/tool.exe", &dest).is_ok());
+        for program in [
+            "../evil.exe",
+            "C:setup.exe",
+            "\\setup.exe",
+            "/setup.exe",
+            "setup.exe:hidden",
+            "absent-program-xyz.exe",
+            "sub/../../evil.exe",
+        ] {
+            assert!(
+                resolve_setup_program(program, &dest).is_err(),
+                "{program}"
+            );
+        }
+        assert_eq!(
+            resolve_setup_program("C:\\Tools\\setup.exe", &dest)
+                .unwrap(),
+            PathBuf::from("C:\\Tools\\setup.exe")
+        );
+        assert_eq!(
+            resolve_setup_program("\\\\server\\share\\setup.exe", &dest)
+                .unwrap(),
+            PathBuf::from("\\\\server\\share\\setup.exe")
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                dir.join("evil.exe"),
+                dest.join("linked.exe"),
+            )
+            .unwrap();
+            assert!(resolve_setup_program("linked.exe", &dest).is_err());
+        }
+        let _ = fs::remove_dir_all(&dir);
+        // -ierr value semantics reach the GUI guard, and a
+        // data command keeps stdout under any spelling or
+        // switch position.
+        env::set_var("RUSTAR_IERR_STDERR", "0");
+        {
+            let _guard = MessageControlGuard::from_env();
+            assert!(!message_to_stderr());
+        }
+        env::set_var("RUSTAR_IERR_STDERR", "true");
+        IERR_STDERR.store(true, std::sync::atomic::Ordering::Relaxed);
+        for args in [
+            vec!["-ierr".to_string(), "L".to_string(), "a.rar".into()],
+            vec!["LIST".to_string(), "a.rar".into()],
+            vec!["-ierr".to_string(), "cw".to_string(), "a.rar".into()],
+            vec!["-V".to_string()],
+        ] {
+            let guard = data_stdout_guard(&args);
+            assert!(guard.is_some(), "{args:?}");
+            assert!(!message_to_stderr(), "{args:?}");
+            drop(guard);
+        }
+        assert!(data_stdout_guard(&[
+            "c".to_string(),
+            "a.rar".into(),
+            "new comment".into(),
+        ])
+        .is_none());
+        IERR_STDERR.store(false, std::sync::atomic::Ordering::Relaxed);
+        env::remove_var("RUSTAR_IERR_STDERR");
     }
 
     #[test]

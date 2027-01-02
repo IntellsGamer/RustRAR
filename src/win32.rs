@@ -1002,7 +1002,34 @@ fn set_text(hwnd: HWND, s: &str) {
         let _ = SetWindowTextW(hwnd, pcw(&w));
     }
 }
+/// A comment file read within the comment budget: an
+/// oversized or non-regular file refuses instead of
+/// loading without bound into a dialog.
+fn read_comment_file(
+    path: &std::path::Path,
+) -> std::io::Result<String> {
+    let raw = crate::read_capped_path(path, 16 * 1024 * 1024)?;
+    if raw.len() > 16 * 1024 * 1024 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "comment file is too large",
+        ));
+    }
+    Ok(crate::decode_config_text(&raw))
+}
+
 fn msg_box(owner: HWND, text: &str, caption: &str, style: u32) -> i32 {
+    // An error box can carry an archive, path, or entry
+    // name that embeds a held credential or a credential
+    // assignment; mask it exactly as the command line
+    // masks its errors. Confirmations keep their text.
+    let masked;
+    let text = if style & MB_ICONERROR != 0 {
+        masked = crate::mask_secret_text(text);
+        &masked
+    } else {
+        text
+    };
     // Native MessageBoxW always renders light, even with dark
     // chrome allowed for the app (verified live: Test result in
     // dark mode). In dark theme use our own dialog, which follows
@@ -1575,10 +1602,31 @@ fn log_line(text: &str) {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(100)
             .clamp(1, 100_000);
-        if let Ok(current) = std::fs::read_to_string(&path) {
-            let tail =
-                crate::wizard_settings::truncate_log_tail(&current, limit_kb * 1024);
-            if tail.len() < current.len() {
+        // Read only a bounded tail: the limit exists to
+        // keep the file small, so enforcing it must not
+        // load an unbounded file whole first.
+        let budget = limit_kb * 1024;
+        let size = std::fs::metadata(&path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if size > budget as u64 {
+            use std::io::{Read, Seek, SeekFrom};
+            let tail_text = std::fs::File::open(&path).and_then(
+                |mut file| {
+                    file.seek(SeekFrom::End(
+                        -(budget as i64 + 1),
+                    ))?;
+                    let mut raw = Vec::new();
+                    file.take(budget as u64 + 1)
+                        .read_to_end(&mut raw)?;
+                    Ok(crate::decode_config_text(&raw))
+                },
+            );
+            if let Ok(current) = tail_text {
+                let tail =
+                    crate::wizard_settings::truncate_log_tail(
+                        &current, budget,
+                    );
                 let _ = crate::atomic_write(&path, tail.as_bytes());
             }
         }
@@ -12309,7 +12357,7 @@ fn comment_dialog(app: *mut App) {
             match id {
                 102 => {
                     if let Some(p) = open_file_dialog(owner, "Load comment", &[("Text files", "*.txt"), ("All files", "*.*")], None) {
-                        match std::fs::read_to_string(&p) {
+                        match read_comment_file(&p) {
                             Ok(text) => ctx.set(101, &text),
                             Err(e) => err_box(owner, &format!("Cannot read {}: {e}", p.display())),
                         }
@@ -13080,7 +13128,10 @@ fn view_log(app: *mut App) {
         if !path.exists() {
             let _ = std::fs::write(&path, "");
         }
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let text = match crate::read_small_config(&path) {
+            Some(raw) => crate::decode_config_text(&raw),
+            None => "(log is too large to display)".to_string(),
+        };
         let mut spec = DlgSpec::new("Log file", 420, 260);
         spec.controls = vec![
             ctl(
@@ -13687,7 +13738,7 @@ fn info_dialog(app: *mut App) {
                             &[("Text files", "*.txt"), ("All files", "*.*")],
                             None,
                         ) {
-                            match std::fs::read_to_string(&p) {
+                            match read_comment_file(&p) {
                                 Ok(text) => {
                                     ctx.set(2102, &text.replace('\n', "\r\n"))
                                 }
@@ -15324,7 +15375,7 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
                 702 => {
                     if let Some(p) = open_file_dialog(owner, "Load a comment from the file", &[("Text files", "*.txt"), ("All files", "*.*")], None) {
                         ctx.set(701, &p.to_string_lossy());
-                        match std::fs::read_to_string(&p) {
+                        match read_comment_file(&p) {
                             Ok(text) => ctx.set(703, &text),
                             Err(e) => err_box(owner, &format!("Cannot read {}: {e}", p.display())),
                         }
@@ -15635,7 +15686,9 @@ fn create_from_add(
         let comment_text = if !result.get(703).trim().is_empty() {
             result.get(703).to_string()
         } else if !result.get(701).trim().is_empty() {
-            match std::fs::read_to_string(result.get(701).trim()) {
+            match read_comment_file(std::path::Path::new(
+                result.get(701).trim(),
+            )) {
                 Ok(text) => text,
                 Err(e) => {
                     err_box(

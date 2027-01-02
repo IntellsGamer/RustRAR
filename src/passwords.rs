@@ -44,15 +44,32 @@ pub fn scrub_credential_env() {
     // every other path that rewrites variables around an
     // operation or a launch.
     let _lock = crate::env_lock();
+    // Any spelling of a carrier name (case, separators,
+    // fullwidth) names the same carrier: reading only the
+    // canonical spelling would leave an alias spelling in
+    // the environment for child processes to inherit and
+    // run the operation without the credential it carries.
+    // var_os, not var: a non-UTF-8 credential value is
+    // still a credential, decoded the way non-UTF-8 argv is.
+    let present: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+        std::env::vars_os().collect();
     for (slot, key) in CREDENTIAL_ENV_KEYS.iter().enumerate() {
-        // var_os, not var: a non-UTF-8 credential value is
-        // still a credential. Reading it with var() would
-        // both drop it (the operation then runs without it)
-        // and leave it in the environment for child
-        // processes to inherit. The legacy name decode is
-        // the same one non-UTF-8 argv gets.
-        if let Some(raw) = std::env::var_os(key) {
-            let value = crate::decode_raw_name(&crate::os_bytes(&raw));
+        let canonical: String = key
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        for (name, raw) in &present {
+            let normalized: String =
+                crate::fold_secret_spelling(&name.to_string_lossy())
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_uppercase())
+                    .collect();
+            if normalized != canonical {
+                continue;
+            }
+            let value =
+                crate::decode_raw_name(&crate::os_bytes(raw));
             if !value.is_empty() {
                 // The latest supplied value wins: keeping
                 // an earlier one would run the operation
@@ -63,7 +80,7 @@ pub fn scrub_credential_env() {
                     store[slot] = Some(value);
                 }
             }
-            std::env::remove_var(key);
+            std::env::remove_var(name);
         }
     }
 }
@@ -521,7 +538,20 @@ fn store(master: &str, entries: &[(String, String)]) -> io::Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
-    crate::atomic_write(&path, &raw)
+    crate::atomic_write(&path, &raw)?;
+    // The vault is encrypted, but its ciphertext is still
+    // an offline verifier: a mode preserved from a
+    // world-readable predecessor must not keep it readable
+    // by every local user.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            &path,
+            fs::Permissions::from_mode(0o600),
+        )?;
+    }
+    Ok(())
 }
 
 fn valid_name(name: &str) -> io::Result<()> {
@@ -849,6 +879,24 @@ mod tests {
             names,
             ["entry0", "entry1", "entry2", "entry3"]
         );
+        // A world-readable predecessor does not keep the
+        // stored vault world-readable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                &vault,
+                fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+            vault_add("master", "modecheck", "saved").unwrap();
+            let mode = fs::metadata(&vault)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         std::env::remove_var("RUSTAR_VAULT");
         let _ = fs::remove_dir_all(&dir);
     }
