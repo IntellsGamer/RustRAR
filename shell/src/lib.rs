@@ -324,7 +324,8 @@ mod imp {
     }
 
     fn shell_setting(name: &str) -> bool {
-        shell_setting_default(name, true)
+        let default = !matches!(name, "LegacyContextMenus" | "ItemAddToZip" | "ItemTest" | "ItemConvert" | "SfxCheckCloud");
+        shell_setting_default(name, default)
     }
 
     /// Master gate: when shell integration is off, every entry
@@ -366,7 +367,7 @@ mod imp {
             )
             .is_ok();
             let _ = RegCloseKey(key);
-            if ok {
+            if ok && ty == REG_DWORD && len == 4 {
                 data != 0
             } else {
                 default
@@ -436,7 +437,10 @@ mod imp {
         // setting falls back to the original default. The
         // settings writer always writes the value, seeding
         // "*.iso" when unset, so empty here is explicit.
-        let masks = shell_setting_string("AlwaysArchivingFor");
+        let masks = match reg_value_wide(HKEY_CURRENT_USER, "Software\\RustRAR\\Shell", Some("AlwaysArchivingFor")) {
+            Some(wide) => String::from_utf16_lossy(&wide),
+            None => "*.iso".to_string(),
+        };
         if masks.trim().is_empty() {
             return false;
         }
@@ -547,11 +551,11 @@ mod imp {
         // Bare "rustrar.exe" depends on Explorer's PATH/cwd and
         // silently does nothing when it misses.
         for cand in registry_exe_candidates() {
-            if cand.is_file() {
+            if cand.is_absolute() && cand.file_name().is_some_and(|n| n.eq_ignore_ascii_case("rustrar.exe")) && cand.is_file() {
                 return cand;
             }
         }
-        PathBuf::from("rustrar.exe")
+        PathBuf::new()
     }
 
     fn selection_paths(array: Option<&IShellItemArray>) -> Vec<PathBuf> {
@@ -630,27 +634,58 @@ mod imp {
         }
     }
 
-    /// SFX exe: contains ZIP EOCD or RAR signature in tail/head scan.
+    /// SFX exe: PE image carrying a structurally valid ZIP
+    /// end-of-central-directory or RAR signature plus header.
     fn is_sfx(path: &std::path::Path) -> bool {
         if !sfx_check_allowed(path) {
             return false;
         }
         use std::io::{Read, Seek, SeekFrom};
-        let Ok(mut f) = std::fs::File::open(path) else {
-            return false;
-        };
-        let Ok(len) = f.seek(SeekFrom::End(0)) else {
-            return false;
-        };
-        let scan = len.min(1 << 20);
-        if f.seek(SeekFrom::End(-(scan as i64))).is_err() {
+        let Ok(mut f) = std::fs::File::open(path) else { return false };
+        let Ok(len) = f.seek(SeekFrom::End(0)) else { return false };
+        if len < 64 {
             return false;
         }
-        let mut buf = vec![0u8; scan as usize];
-        if f.read_exact(&mut buf).is_err() {
+        let mut head = vec![0u8; (len.min(16 << 20)) as usize];
+        if f.seek(SeekFrom::Start(0)).is_err() || f.read_exact(&mut head).is_err() || &head[..2] != b"MZ" {
             return false;
         }
-        buf.windows(4).any(|w| w == b"PK\x05\x06" || w == b"Rar!")
+        let tail_len = len.min(1 << 20) as usize;
+        let mut tail = vec![0u8; tail_len];
+        if f.seek(SeekFrom::End(-(tail_len as i64))).is_err() || f.read_exact(&mut tail).is_err() {
+            return false;
+        }
+        let tail_at = len - tail_len as u64;
+        for (at, _) in tail.windows(4).enumerate().filter(|(_, w)| *w == b"PK\x05\x06") {
+            if at + 22 > tail.len() {
+                continue;
+            }
+            let eocd = &tail[at..at + 22];
+            let comment = u16::from_le_bytes([eocd[20], eocd[21]]) as usize;
+            if at + 22 + comment != tail.len() {
+                continue;
+            }
+            let cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]) as u64;
+            let cd_off = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]) as u64;
+            let entries = u16::from_le_bytes([eocd[10], eocd[11]]);
+            if entries > 0 && cd_size > 0 && cd_off + cd_size <= tail_at + at as u64 {
+                return true;
+            }
+        }
+        let rar_at = |buf: &[u8]| -> bool {
+            for (at, _) in buf.windows(4).enumerate().filter(|(_, w)| *w == b"Rar!") {
+                let rest = &buf[at..];
+                if rest.starts_with(b"Rar!\x1a\x07\x01\x00") && rest.len() > 16 {
+                    return true;
+                }
+                if rest.starts_with(b"Rar!\x1a\x07\x00") && rest.len() >= 14 && rest[9] == 0x73
+                    && u16::from_le_bytes([rest[12], rest[13]]) >= 13 {
+                    return true;
+                }
+            }
+            false
+        };
+        rar_at(&head) || rar_at(&tail)
     }
 
     fn kind_title(kind: Kind, paths: &[PathBuf]) -> OsString {
@@ -755,6 +790,9 @@ mod imp {
         // job/console state can take Explorer down with us.
         use std::os::windows::process::CommandExt;
         let exe = exe_path();
+        if exe.as_os_str().is_empty() {
+            return;
+        }
         for flags in spawn_flag_ladder() {
             match std::process::Command::new(&exe)
                 .args(args)
