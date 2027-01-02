@@ -1072,6 +1072,111 @@ pub fn archive_end(path: &Path, kind: Kind) -> Option<u64> {
 /// directory tree a rebuild would omit). Anything else
 /// is data a whole-file replacement would destroy
 /// beyond the entries it carries over.
+/// Every existing file extraction of this archive may
+/// read: the cabinet chain and the ARJ volume set, not
+/// only the named file. A snapshot that digests only
+/// the named file cannot prove the neighbour bytes the
+/// extraction actually consumed. Bounded by the same
+/// chain limits the parsers enforce; a chain past them
+/// yields what was walked and the parse itself refuses.
+pub fn set_files(path: &Path, kind: Kind) -> Vec<std::path::PathBuf> {
+    match kind {
+        Kind::Cab => {
+            let Ok(mut first) = cab_parse_one(path) else {
+                return vec![path.to_path_buf()];
+            };
+            let mut guard = 0;
+            while let Some(prev_name) = first.prev.clone() {
+                guard += 1;
+                if guard > 256 {
+                    break;
+                }
+                match cab_sibling(&first.path, &prev_name) {
+                    Some(prev_path) if prev_path != first.path => {
+                        match cab_parse_one(&prev_path) {
+                            Ok(prev) => first = prev,
+                            Err(_) => break,
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            let mut files = vec![first.path.clone()];
+            let mut last = first;
+            loop {
+                let Some(next_name) = last.next.clone() else { break };
+                if files.len() > 256 {
+                    break;
+                }
+                match cab_sibling(&last.path, &next_name) {
+                    Some(next_path) if !files.contains(&next_path) => {
+                        match cab_parse_one(&next_path) {
+                            Ok(next) => {
+                                files.push(next_path);
+                                last = next;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            files
+        }
+        Kind::Arj => {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let lower = name.to_lowercase();
+            let first_path = if lower.len() > 4
+                && lower.as_bytes()[lower.len() - 4] == b'.'
+                && lower.as_bytes()[lower.len() - 3] == b'a'
+                && lower[lower.len() - 2..]
+                    .chars()
+                    .all(|c| c.is_ascii_digit())
+            {
+                let stem = &name[..name.len() - 4];
+                let upper = name.chars().any(|c| c.is_ascii_uppercase())
+                    && !name.chars().any(|c| c.is_ascii_lowercase());
+                let candidate = path.with_file_name(format!(
+                    "{stem}.{}",
+                    if upper { "ARJ" } else { "arj" }
+                ));
+                if candidate.is_file() {
+                    candidate
+                } else {
+                    path.to_path_buf()
+                }
+            } else {
+                path.to_path_buf()
+            };
+            let mut files = vec![first_path.clone()];
+            loop {
+                if files.len() > 100 {
+                    break;
+                }
+                let last = files.last().unwrap().clone();
+                let continues = arj_parse_one(&last).is_ok_and(|one| {
+                    one.main_volume
+                        || one.entries.iter().any(|(_, f)| f & 0x04 != 0)
+                });
+                if !continues {
+                    break;
+                }
+                let next = arj_volume_name(&first_path, files.len());
+                if !next.is_file() || files.contains(&next) {
+                    break;
+                }
+                files.push(next);
+            }
+            files
+        }
+        _ => vec![path.to_path_buf()],
+    }
+}
+
 pub fn plain_archive(path: &Path, kind: Kind) -> bool {
     let Ok(file_len) = std::fs::metadata(path).map(|m| m.len()) else {
         return false;
