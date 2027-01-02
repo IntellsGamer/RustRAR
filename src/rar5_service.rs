@@ -1027,7 +1027,11 @@ fn partial_service_info(path: &Path) -> ServiceInfo {
         let extra = &header[header.len() - extra_size..];
         match htype {
             4 => {
-                info.header_encrypted = true;
+                // An encryption header claim behind a
+                // damaged CRC is not proven header
+                // encryption; the strict verdict above
+                // owns that flag. The walk can go no
+                // further either way.
                 break;
             }
             1 => {

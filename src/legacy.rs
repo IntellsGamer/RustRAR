@@ -1185,6 +1185,78 @@ fn udf_archive_end(path: &Path) -> Option<u64> {
     if vds_loc.checked_add(vds_blocks)? > sectors {
         return None;
     }
+    // The anchor alone does not bound the image: bytes
+    // appended in whole sectors can leave an anchor at
+    // the last sector or 256 before it by construction
+    // (255 appended sectors move the original trailing
+    // anchor to exactly that spot). The structures the
+    // descriptor sequence describes must account for
+    // the tail: partitions, the reserve sequence, and
+    // the integrity sequence bound the described image,
+    // and nonzero sectors past that bound (the trailing
+    // anchor itself aside) are appended data, not the
+    // zero reserve a complete image may carry there.
+    let mut described_end = 257u64.max(vds_loc + vds_blocks);
+    let reserve_len = u32le(&anchor[24..28]) as u64;
+    let reserve_loc = u32le(&anchor[28..32]) as u64;
+    if reserve_len > 0 && reserve_loc > 0 {
+        described_end =
+            described_end.max(reserve_loc + reserve_len.div_ceil(2048));
+    }
+    let mut block_size = 2048u64;
+    let mut partitions: Vec<(u64, u64)> = Vec::new();
+    for i in 0..vds_blocks.min(1024) {
+        let mut desc = vec![0u8; 2048];
+        if read_at(&mut file, (vds_loc + i) * 2048, &mut desc).is_err() {
+            break;
+        }
+        match udf_tag(&desc) {
+            5 => partitions.push((
+                u32le(&desc[188..192]) as u64,
+                u32le(&desc[192..196]) as u64,
+            )),
+            6 => {
+                block_size = u32le(&desc[212..216]) as u64;
+                // Integrity sequence extent (length,
+                // location) ahead of the partition maps.
+                let extent_len = u32le(&desc[432..436]) as u64;
+                let extent_loc = u32le(&desc[436..440]) as u64;
+                if extent_len > 0 && extent_loc > 0 {
+                    described_end = described_end
+                        .max(extent_loc + extent_len.div_ceil(2048));
+                }
+            }
+            8 => break,
+            _ => {}
+        }
+    }
+    if block_size == 0 || !block_size.is_power_of_two() {
+        return None;
+    }
+    for (start, length) in partitions {
+        let end = start
+            .checked_add(length)?
+            .checked_mul(block_size / 2048)?;
+        if end > sectors {
+            return None;
+        }
+        described_end = described_end.max(end);
+    }
+    if described_end > sectors {
+        return None;
+    }
+    let mut sector = described_end;
+    while sector < sectors {
+        if sector == sectors - 1 && anchor_at(&mut file, sector) {
+            break;
+        }
+        let mut data = vec![0u8; 2048];
+        read_at(&mut file, sector * 2048, &mut data).ok()?;
+        if data.iter().any(|b| *b != 0) {
+            return None;
+        }
+        sector += 1;
+    }
     Some(file_len)
 }
 
@@ -1223,7 +1295,10 @@ pub fn z_stream_decodes(path: &Path, start: u64, end: u64) -> bool {
     let mut total: u64 = 0;
     loop {
         match decoder.read(&mut buf) {
-            Ok(0) => return true,
+            // No output at all proves nothing: a header
+            // with no complete code behind it decodes
+            // empty whatever follows.
+            Ok(0) => return total > 0,
             Ok(n) => {
                 total += n as u64;
                 if total > 512 * 1024 * 1024 {
@@ -1232,7 +1307,18 @@ pub fn z_stream_decodes(path: &Path, start: u64, end: u64) -> bool {
                     return true;
                 }
             }
-            Err(_) => return false,
+            Err(_) => {
+                // A stream followed by junk fails where
+                // the junk starts, not where the stream
+                // ends: the format has no terminator to
+                // separate them. A candidate that decoded
+                // a run of output cleanly before the
+                // failure was a stream with something
+                // after it; a few magic bytes in other
+                // data fail within the first codes, long
+                // before this much output.
+                return total >= 16;
+            }
         }
     }
 }
@@ -1253,6 +1339,13 @@ pub fn alternate_tree(path: &Path, kind: Kind) -> Option<&'static str> {
             let mut file = File::open(path).ok()?;
             let mut primary = false;
             let mut joliet = false;
+            // Every descriptor beside the listed tree is
+            // content a rebuild omits: a supplementary
+            // tree in another character set (not only a
+            // Joliet one), a boot record, or a partition
+            // descriptor, exactly as a Joliet tree omits
+            // the primary.
+            let mut other: Option<&'static str> = None;
             for sector in 16..64u64 {
                 let mut desc = [0u8; 2048];
                 if read_at(&mut file, sector * 2048, &mut desc).is_err() {
@@ -1262,6 +1355,7 @@ pub fn alternate_tree(path: &Path, kind: Kind) -> Option<&'static str> {
                     break;
                 }
                 match desc[0] {
+                    0 => other = other.or(Some("boot")),
                     1 => primary = true,
                     2 => {
                         let esc = &desc[88..120];
@@ -1270,16 +1364,19 @@ pub fn alternate_tree(path: &Path, kind: Kind) -> Option<&'static str> {
                             .any(|w| w == b"%/@" || w == b"%/C" || w == b"%/E")
                         {
                             joliet = true;
+                        } else {
+                            other = other.or(Some("supplementary"));
                         }
                     }
+                    3 => other = other.or(Some("partition")),
                     255 => break,
-                    _ => {}
+                    _ => other = other.or(Some("volume descriptor")),
                 }
             }
             if primary && joliet {
                 Some("primary/Rock Ridge")
             } else {
-                None
+                other
             }
         }
         Kind::Udf => {
@@ -7660,6 +7757,12 @@ mod tests {
     fn udf_sector(tag: u16) -> Vec<u8> {
         let mut sector = vec![0u8; 2048];
         sector[0..2].copy_from_slice(&tag.to_le_bytes());
+        sector[4] = sector[..16]
+            .iter()
+            .enumerate()
+            .fold(0u8, |sum, (i, b)| {
+                sum.wrapping_add(if i == 4 { 0 } else { *b })
+            });
         sector
     }
 
@@ -7955,5 +8058,77 @@ mod tests {
         assert!(!plain_archive(&path, Kind::Z));
         assert!(z_stream_decodes(&path, 0, z.len() as u64));
         assert!(!z_stream_decodes(&path, 0, 4));
+
+        // A stream followed by junk still decodes as a
+        // layer: the failure lands in the junk, after
+        // the stream's own output.
+        let z_junk = [
+            z_encode(b"hello z layer, hello z layer", 16, true, None),
+            b"\xff\xff\xff\xff".to_vec(),
+        ]
+        .concat();
+        let path = temp_file("junk.Z", &z_junk);
+        assert!(z_stream_decodes(&path, 0, z_junk.len() as u64));
+    }
+
+    #[test]
+    fn udf_sector_aligned_append_and_supplementary_tree() {
+        // Appending 255 whole sectors leaves the
+        // original trailing anchor 256 sectors before
+        // the new end; the described structures do not
+        // account for the appended sectors, so the end
+        // is unproven and the image is not plain. Zero
+        // reserve sectors past the described image are
+        // alignment and stay plain.
+        let image = udf_image(false);
+        let mut junked = image.clone();
+        junked.resize(image.len() + 255 * 2048, 0);
+        let marker = image.len() + 100 * 2048;
+        junked[marker..marker + 15].copy_from_slice(b"APPENDED-MARKER");
+        let path = temp_file("sector-appended.udf", &junked);
+        assert_eq!(archive_end(&path, Kind::Udf), None);
+        assert!(!plain_archive(&path, Kind::Udf));
+        let mut padded = image.clone();
+        padded.resize(image.len() + 255 * 2048, 0);
+        let path = temp_file("sector-padded.udf", &padded);
+        assert_eq!(
+            archive_end(&path, Kind::Udf),
+            Some(padded.len() as u64)
+        );
+        assert!(plain_archive(&path, Kind::Udf));
+
+        // A supplementary descriptor without Joliet
+        // escape sequences is still an alternate tree
+        // the listing omits, as is a boot record.
+        let root = dir_sector(&[
+            iso_record(&[0], 20, 2048, 2, &[]),
+            iso_record(&[1], 20, 2048, 2, &[]),
+            iso_record(b"A.TXT;1", 21, 5, 0, &[]),
+        ]);
+        for (label, extra) in [
+            ("supplementary", iso_descriptor(2, 20, false)),
+            ("boot", iso_descriptor(0, 20, false)),
+        ] {
+            let mut desc = iso_descriptor(1, 20, false);
+            desc[80..84].copy_from_slice(&22u32.to_le_bytes());
+            desc[84..88].copy_from_slice(&22u32.to_be_bytes());
+            let mut extra = extra;
+            extra[80..84].copy_from_slice(&22u32.to_le_bytes());
+            extra[84..88].copy_from_slice(&22u32.to_be_bytes());
+            let image = iso_image(&[
+                (16, desc),
+                (17, extra),
+                (18, iso_descriptor(255, 0, false)),
+                (20, root.clone()),
+                (21, b"hello".to_vec()),
+            ]);
+            let path = temp_file("alternate.iso", &image);
+            assert_eq!(
+                alternate_tree(&path, Kind::Iso),
+                Some(label),
+                "{label}"
+            );
+            assert!(!plain_archive(&path, Kind::Iso), "{label}");
+        }
     }
 }

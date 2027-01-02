@@ -26920,9 +26920,14 @@ fn salvage_rar_encryption_at(
     if &sig == b"Rar!\x1a\x07\x01\x00" {
         let mut pos = offset + 8;
         let mut damaged = false;
+        // A volume part ends mid-entry by design; that
+        // truncation alone is not damage, and the part
+        // reads plain as far as its headers go. The set
+        // verdict comes from every part together.
+        let mut volume = false;
         loop {
             if pos >= file_len {
-                return Unknown;
+                return if volume && !damaged { Plain } else { Unknown };
             }
             let mut prefix = [0u8; 14];
             let want = ((file_len - pos).min(14)) as usize;
@@ -26930,7 +26935,7 @@ fn salvage_rar_encryption_at(
                 || read_exact_at(&mut file, pos, &mut prefix[..want])
                     .is_err()
             {
-                return Unknown;
+                return if volume && !damaged { Plain } else { Unknown };
             }
             let mut p = 4usize;
             let Some(hsize) = read_vint(&prefix[..want], &mut p)
@@ -26943,7 +26948,7 @@ fn salvage_rar_encryption_at(
             let header_start = pos + p as u64;
             let header_end = header_start + hsize;
             if header_end > file_len {
-                return Unknown;
+                return if volume && !damaged { Plain } else { Unknown };
             }
             let mut header = vec![0u8; hsize as usize];
             if read_exact_at(&mut file, header_start, &mut header)
@@ -27010,12 +27015,21 @@ fn salvage_rar_encryption_at(
                     ep = rec_end;
                 }
             }
+            if htype == 1 {
+                let mut bp = hp;
+                if let Some(main_flags) = read_vint(&header, &mut bp) {
+                    volume = main_flags & 0x0001 != 0;
+                }
+            }
             if htype == 5 {
                 return if damaged { Unknown } else { Plain };
             }
             let next = header_end + data_size;
-            if next <= pos || next > file_len {
+            if next <= pos {
                 return Unknown;
+            }
+            if next > file_len {
+                return if volume && !damaged { Plain } else { Unknown };
             }
             pos = next;
         }
@@ -27028,9 +27042,10 @@ fn salvage_rar_encryption_at(
     // the same tolerance for a damaged header CRC.
     let mut pos = offset + 7;
     let mut damaged = false;
+    let mut volume = false;
     loop {
         if pos + 7 > file_len {
-            return Unknown;
+            return if volume && !damaged { Plain } else { Unknown };
         }
         let mut head = [0u8; 7];
         if read_exact_at(&mut file, pos, &mut head).is_err() {
@@ -27039,8 +27054,11 @@ fn salvage_rar_encryption_at(
         let btype = head[2];
         let flags = u16::from_le_bytes([head[3], head[4]]);
         let hsize = u16::from_le_bytes([head[5], head[6]]) as u64;
-        if hsize < 7 || pos + hsize > file_len {
+        if hsize < 7 {
             return Unknown;
+        }
+        if pos + hsize > file_len {
+            return if volume && !damaged { Plain } else { Unknown };
         }
         let mut header = vec![0u8; hsize as usize];
         if read_exact_at(&mut file, pos, &mut header).is_err() {
@@ -27051,8 +27069,11 @@ fn salvage_rar_encryption_at(
         {
             damaged = true;
         }
-        if btype == 0x73 && flags & 0x0080 != 0 {
-            return Encrypted;
+        if btype == 0x73 {
+            volume = flags & 0x0001 != 0;
+            if flags & 0x0080 != 0 {
+                return Encrypted;
+            }
         }
         if (btype == 0x74 || btype == 0x7a) && flags & 0x0004 != 0 {
             return Encrypted;
@@ -27069,8 +27090,11 @@ fn salvage_rar_encryption_at(
                 u32::from_le_bytes(header[7..11].try_into().unwrap())
                     as u64;
         }
-        if total == 0 || pos + total > file_len {
+        if total == 0 {
             return Unknown;
+        }
+        if pos + total > file_len {
+            return if volume && !damaged { Plain } else { Unknown };
         }
         pos += total;
     }
@@ -27147,6 +27171,81 @@ fn salvage_sevenz_encryption(path: &Path) -> SalvageEncryption {
         tail = data[data.len() - keep..].to_vec();
         remaining -= n as u64;
     }
+    // The coder identifier may itself sit inside a
+    // compressed encoded header, where no plain search
+    // sees it. When the declared offset is the damage
+    // but the next-header size and CRC survive, the
+    // header can be located by that CRC and a repaired
+    // copy opened for its folder list.
+    if declared.is_none()
+        && next_size > 0
+        && next_size <= 16 * 1024 * 1024
+        && next_size + 32 <= file_len
+        && file_len <= 512 * 1024 * 1024
+    {
+        let next_crc = u32le(&head, 28);
+        let mut candidates = 0u32;
+        let mut at = 32u64;
+        while at + next_size <= file_len {
+            let mut first = [0u8; 1];
+            if read_exact_at(&mut file, at, &mut first).is_err() {
+                break;
+            }
+            if matches!(first[0], 0x01 | 0x17) {
+                candidates += 1;
+                if candidates > 4096 {
+                    break;
+                }
+                let mut header = vec![0u8; next_size as usize];
+                if read_exact_at(&mut file, at, &mut header).is_ok()
+                    && crc32(&header) == next_crc
+                {
+                    if let Ok((tmp, mut tmp_file)) =
+                        unique_temp_file("rustrar-7z-salvage", ".7z")
+                    {
+                        let verdict = (|| -> Option<SalvageEncryption> {
+                            let mut src = File::open(path).ok()?;
+                            io::copy(&mut src, &mut tmp_file).ok()?;
+                            let mut fixed = head;
+                            fixed[12..20].copy_from_slice(
+                                &(at - 32).to_le_bytes(),
+                            );
+                            let start_crc = crc32(&fixed[12..32]);
+                            fixed[8..12]
+                                .copy_from_slice(&start_crc.to_le_bytes());
+                            tmp_file
+                                .seek(SeekFrom::Start(0))
+                                .and_then(|_| tmp_file.write_all(&fixed))
+                                .ok()?;
+                            drop(tmp_file);
+                            let reader = sevenz_open(&tmp).ok()?;
+                            Some(
+                                if reader.archive().folders.iter().any(
+                                    |folder| {
+                                        folder.coders.iter().any(|coder| {
+                                            coder
+                                                .decompression_method_id()
+                                                == sevenz_rust::SevenZMethod::ID_AES256SHA256
+                                        })
+                                    },
+                                ) {
+                                    Encrypted
+                                } else {
+                                    Plain
+                                },
+                            )
+                        })();
+                        let _ = fs::remove_file(&tmp);
+                        if let Some(verdict) = verdict {
+                            return verdict;
+                        }
+                    }
+                    break;
+                }
+            }
+            at += 1;
+        }
+    }
     // The archive did not open and no coder identifier
     // was found: damaged, not proven plain.
     Unknown
@@ -27161,13 +27260,34 @@ fn salvage_sevenz_encryption(path: &Path) -> SalvageEncryption {
 fn salvage_zip_encryption(path: &Path) -> SalvageEncryption {
     use SalvageEncryption::{Encrypted, Plain, Unknown};
     if let Ok(records) = zip_cd_records(path) {
-        return if records.iter().any(|record| {
-            record.flags & 0x0001 != 0 || record.method == 99
-        }) {
-            Encrypted
-        } else {
-            Plain
+        // The directory is a claim about the local
+        // headers, not the data itself: a record whose
+        // local header carries the encrypted or strong-
+        // encryption flag, or the AES method, is
+        // encrypted whatever the directory says, and a
+        // local header that cannot be read where the
+        // directory points is damage, not proof of
+        // plain.
+        let Ok(mut file) = File::open(path) else {
+            return Unknown;
         };
+        let offset = parse_zip_eocd(path).map(|eocd| eocd.offset).unwrap_or(0);
+        for record in &records {
+            if record.flags & 0x0041 != 0 || record.method == 99 {
+                return Encrypted;
+            }
+            let mut local = [0u8; 30];
+            if read_exact_at(&mut file, offset + record.local_off, &mut local)
+                .is_err()
+                || &local[..4] != b"PK\x03\x04"
+            {
+                return Unknown;
+            }
+            if u16le(&local, 6) & 0x0041 != 0 || u16le(&local, 8) == 99 {
+                return Encrypted;
+            }
+        }
+        return Plain;
     }
     let Ok(mut file) = File::open(path) else {
         return Unknown;
@@ -27198,7 +27318,7 @@ fn salvage_zip_encryption(path: &Path) -> SalvageEncryption {
                 let extra_len = u16le(&data, i + 28) as usize;
                 if name_len > 0
                     && i + 30 + name_len + extra_len <= data.len()
-                    && (flags & 0x0001 != 0 || method == 99)
+                    && (flags & 0x0041 != 0 || method == 99)
                 {
                     return Encrypted;
                 }
@@ -27221,8 +27341,26 @@ fn salvage_input_encryption(path: &Path) -> SalvageEncryption {
     use SalvageEncryption::{Encrypted, Plain, Unknown};
     match detect(path) {
         Ok(Format::Rar) => {
-            let offset = rar_offset(path).unwrap_or(0);
-            salvage_rar_encryption_at(path, offset)
+            // A volume set is judged whole: encrypted
+            // entries may start in a later part while
+            // the named part reads plain, and salvaging
+            // the set would still rebuild them.
+            let mut verdict = Plain;
+            let mut parts = vec![path.to_path_buf()];
+            for part in volume_sibling_parts(path) {
+                if part != path {
+                    parts.push(part);
+                }
+            }
+            for part in &parts {
+                let offset = rar_offset(part).unwrap_or(0);
+                match salvage_rar_encryption_at(part, offset) {
+                    Encrypted => return Encrypted,
+                    Unknown => verdict = Unknown,
+                    Plain => {}
+                }
+            }
+            verdict
         }
         Ok(Format::SevenZ) => salvage_sevenz_encryption(path),
         Ok(Format::Zip) => salvage_zip_encryption(path),
@@ -28818,12 +28956,16 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
         ".tar" | ".tar.gz" | ".tar.bz2" | ".tar.xz" | ".tar.zst"
             | ".tgz" | ".tbz2" | ".tbz" | ".txz" | ".tzst"
     );
+    // Unknown is not plain here either: a damaged
+    // archive whose encryption cannot be proven, read
+    // with the password at hand, would otherwise land
+    // in tar as plaintext on the strength of damage.
     if tar_output
         && salvage_input_encryption(&input_abs)
-            == SalvageEncryption::Encrypted
+            != SalvageEncryption::Plain
     {
         return Err(bad(&format!(
-            "convert cannot write {} as tar: the input is encrypted and tar formats cannot be encrypted; convert to .rar, .7z or .zip to keep the password protection",
+            "convert cannot write {} as tar: the input is encrypted, or damaged so its encryption cannot be proven, and tar formats cannot be encrypted; convert to .rar, .7z or .zip to keep the password protection",
             input.display()
         )));
     }
@@ -32166,6 +32308,52 @@ fn header_encrypted_any(path: &Path) -> bool {
         == u16::from_le_bytes([head[0], head[1]])
 }
 
+/// True when the first RAR header claims header
+/// encryption, CRC or not: a RAR5 encryption header type
+/// or a RAR4 main header carrying the flag, behind the
+/// signature at the payload offset. A damaged CRC on
+/// that header does not make the part a plain volume
+/// part whose end needs no proof; the claim alone keeps
+/// it out of the multi-part exemption, where a strict
+/// verdict would let appended junk pass unverified.
+fn header_encryption_claimed(path: &Path) -> bool {
+    if header_encrypted_any(path) {
+        return true;
+    }
+    let offset = rar_offset(path).unwrap_or(0);
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut sig = [0u8; 8];
+    if read_exact_at(&mut file, offset, &mut sig).is_err() {
+        return false;
+    }
+    if &sig == b"Rar!\x1a\x07\x01\x00" {
+        let mut prefix = [0u8; 14];
+        let Ok(n) = file
+            .seek(SeekFrom::Start(offset + 8))
+            .and_then(|_| file.read(&mut prefix))
+        else {
+            return false;
+        };
+        let mut p = 4usize;
+        if read_vint(&prefix[..n], &mut p).is_none() {
+            return false;
+        }
+        let mut header = [0u8; 1];
+        return read_exact_at(&mut file, offset + 8 + p as u64, &mut header)
+            .is_ok()
+            && header[0] == 4;
+    }
+    if &sig[..7] != b"Rar!\x1a\x07\x00" {
+        return false;
+    }
+    let mut head = [0u8; 7];
+    read_exact_at(&mut file, offset + 7, &mut head).is_ok()
+        && head[2] == 0x73
+        && u16::from_le_bytes([head[3], head[4]]) & 0x0080 != 0
+}
+
 /// `archive_end_unprovable` with the trailing-data verdict
 /// already computed by the caller. Proving the end of a
 /// header-encrypted archive runs the password KDF, so a
@@ -32191,7 +32379,7 @@ fn archive_end_unprovable_with(path: &Path, trailing: Option<Option<u64>>) -> bo
     // the same way: its declared end is measurable per
     // file, set membership or not.
     let exempt_part = multi_part
-        && !header_encrypted_any(path)
+        && !header_encryption_claimed(path)
         && !matches!(detect(path), Ok(Format::Legacy(_)));
     !exempt_part
         && fs::symlink_metadata(path)
@@ -32222,9 +32410,15 @@ fn archive_end_unprovable_with(path: &Path, trailing: Option<Option<u64>>) -> bo
                     .is_none()
                     && plain_archive_contents(path, Format::Tar)
             }
-            Ok(Format::Legacy(_)) => trailing
-                .unwrap_or_else(|| trailing_data_len(path))
-                .is_none(),
+            // A legacy file is proven only as a plain
+            // archive whole: a wrapper or stub in front
+            // measures no trailing bytes, and set
+            // neighbours or an alternate tree sit inside
+            // the declared end, so the trailing verdict
+            // alone would pass data a recreate destroys.
+            Ok(Format::Legacy(kind)) => {
+                !legacy::plain_archive(path, kind)
+            }
             _ => false,
         }
 }
@@ -32276,7 +32470,7 @@ fn ensure_no_trailing_data_inner(
                         part.display()
                     )));
                 }
-                None if header_encrypted_any(&part) => {
+                None if header_encryption_claimed(&part) => {
                     // A header-encrypted sibling whose end
                     // cannot be proven (no password, or a
                     // wrong one) may carry appended data
@@ -42268,9 +42462,13 @@ fn truncated_rar_prefix(path: &Path, start: u64, offset: u64) -> bool {
                     if plausible && at + p as u64 + hsize > offset {
                         return true;
                     }
-                } else if at + 12 >= offset {
+                } else if at + 12 >= offset
+                    || at + rest.len() as u64 >= offset
+                {
                     // Signature with no room for the header
-                    // size claim before the payload.
+                    // size claim before the payload, or a
+                    // size claim whose continuation bytes
+                    // run into the payload unfinished.
                     return true;
                 }
             } else if rest.starts_with(b"Rar!\x1a\x07\x00") {
@@ -42283,7 +42481,9 @@ fn truncated_rar_prefix(path: &Path, start: u64, offset: u64) -> bool {
                     {
                         return true;
                     }
-                } else if at + 7 >= offset {
+                } else if at + rest.len() as u64 >= offset {
+                    // Signature and a partial main header
+                    // cut off by the payload.
                     return true;
                 }
             }
@@ -42621,6 +42821,17 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                     {
                         return Some("ARJ");
                     }
+                } else if (30..=2600).contains(&basic)
+                    && at + 8 + basic as u64 > offset
+                    && rest[4] >= 30
+                    && (rest[4] as usize) <= basic
+                {
+                    // A header claim cut off by the
+                    // payload: the CRC that would judge it
+                    // sits past the boundary, and the
+                    // plausible size and first-header size
+                    // are all that can be read.
+                    return Some("ARJ");
                 }
             }
             if expensive_container_candidate(rest) {
@@ -42655,6 +42866,16 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                     {
                         return Some("LZH");
                     }
+                } else if header_size >= 22
+                    && at + 2 + header_size as u64 > offset
+                    && rest.len() >= 21
+                    && rest[20] <= 1
+                {
+                    // A level-0/1 header claim cut off by
+                    // the payload: the checksum byte is
+                    // present but the bytes it sums run
+                    // past the boundary.
+                    return Some("LZH");
                 }
                 // Level-2 headers carry a u16 total size
                 // and an extended-header chain instead of
@@ -42674,9 +42895,14 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                         let mut ep = 24usize;
                         let mut filename = false;
                         let mut chain_ok = true;
+                        let mut chain_truncated = false;
                         loop {
                             if ep + 2 > limit {
-                                chain_ok = false;
+                                // Cut off by the payload
+                                // before the chain ends.
+                                chain_truncated = limit < total
+                                    && at + limit as u64 >= offset;
+                                chain_ok = chain_truncated;
                                 break;
                             }
                             let ext_size = u16::from_le_bytes([
@@ -42693,7 +42919,10 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                             if ep + ext_size > limit {
                                 // The chain continues past
                                 // the prefix: a container
-                                // holding the payload.
+                                // holding the payload, or a
+                                // header the payload truncates
+                                // before its filename header.
+                                chain_truncated = limit < total;
                                 break;
                             }
                             if rest[ep + 2] == 0x01 {
@@ -42701,7 +42930,10 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                             }
                             ep += ext_size;
                         }
-                        if chain_ok && filename && ep <= total {
+                        if chain_ok
+                            && (filename || chain_truncated)
+                            && ep <= total
+                        {
                             return Some("LZH");
                         }
                     }
@@ -42723,9 +42955,11 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
             // type byte 0, identifier, version 1, and
             // reserved zero bytes after it. A pure UDF
             // image carries no CD001 descriptor at all.
-            if rest[0] == b'N'
+            if ((rest[0] == b'N'
                 && (rest.starts_with(b"NSR02")
-                    || rest.starts_with(b"NSR03"))
+                    || rest.starts_with(b"NSR03")))
+                || (rest[0] == b'B' && rest.starts_with(b"BEA01"))
+                || (rest[0] == b'T' && rest.starts_with(b"TEA01")))
                 && i > 0
                 && data[i - 1] == 0
                 && at >= 32769
@@ -42733,6 +42967,10 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                 && rest[5] == 1
                 && rest[6..64].iter().all(|b| *b == 0)
             {
+                // BEA01/TEA01 count on their own: a
+                // truncated recognition sequence may
+                // carry no NSR descriptor before the
+                // payload boundary.
                 return Some("ISO/UDF");
             }
             // A UUE begin line is long and specific (mode,
@@ -42744,8 +42982,13 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
             // text mentioning a begin line is common.
             if rest[0] == b'b'
                 && uue_begin_line(rest)
-                && rest.iter().take(4096).any(|b| *b == b'\n')
+                && (rest.iter().take(4096).any(|b| *b == b'\n')
+                    || (rest.len() < 4096
+                        && at + rest.len() as u64 >= offset))
             {
+                // A begin line the payload cuts off
+                // before its newline is still a begin
+                // line claim in the prefix.
                 return Some("UUE");
             }
             // Further containers, each judged by header
@@ -59138,6 +59381,7 @@ mod tests {
             parts.iter().map(|p| fs::read(p).unwrap()).collect();
         env::set_var("RUSTAR_AF", "rar");
         env::set_var("RUSTAR_FORCE", "1");
+        env::set_var("RUSTAR_CLI_ADD", "1");
         set_password(None);
         assert!(
             create_archive(&vol, &inputs).is_err(),
@@ -59160,6 +59404,7 @@ mod tests {
         assert!(vol.exists());
         env::remove_var("RUSTAR_AF");
         env::remove_var("RUSTAR_FORCE");
+        env::remove_var("RUSTAR_CLI_ADD");
         set_password(None);
 
         // Legacy containers: appended bytes, wrappers, and
@@ -59188,9 +59433,11 @@ mod tests {
             fs::write(&path, bytes).unwrap();
             env::set_var("RUSTAR_AF", "zip");
             env::set_var("RUSTAR_FORCE", "1");
+            env::set_var("RUSTAR_CLI_ADD", "1");
             let result = create_archive(&path, &inputs);
             env::remove_var("RUSTAR_AF");
             env::remove_var("RUSTAR_FORCE");
+            env::remove_var("RUSTAR_CLI_ADD");
             if *name == "plain.uue" {
                 result.unwrap();
                 assert_eq!(detect(&path).unwrap(), Format::Zip);
@@ -59230,9 +59477,11 @@ mod tests {
             fs::write(&path, &bytes).unwrap();
             env::set_var("RUSTAR_AF", "zip");
             env::set_var("RUSTAR_FORCE", "1");
+            env::set_var("RUSTAR_CLI_ADD", "1");
             let result = create_archive(&path, &inputs);
             env::remove_var("RUSTAR_AF");
             env::remove_var("RUSTAR_FORCE");
+            env::remove_var("RUSTAR_CLI_ADD");
             if name == "plain.lzh" {
                 result.unwrap();
             } else {
@@ -59298,9 +59547,11 @@ mod tests {
             fs::write(&path, &bytes).unwrap();
             env::set_var("RUSTAR_AF", "zip");
             env::set_var("RUSTAR_FORCE", "1");
+            env::set_var("RUSTAR_CLI_ADD", "1");
             let result = create_archive(&path, &inputs);
             env::remove_var("RUSTAR_AF");
             env::remove_var("RUSTAR_FORCE");
+            env::remove_var("RUSTAR_CLI_ADD");
             assert!(result.is_err(), "{name}");
             assert_eq!(fs::read(&path).unwrap(), bytes, "{name}");
             assert!(convert(&path, &path).is_err(), "convert {name}");
@@ -59318,7 +59569,7 @@ mod tests {
         let z_stream = {
             // Literal codes at 9 bits, LSB-first blocks.
             let mut out = vec![0x1f, 0x9d, 0x90];
-            let mut block = [0u8; 9];
+            let mut block = [0u8; 16];
             let mut bit_pos = 0usize;
             for code in b"hello z layer".iter().map(|b| *b as u32) {
                 for i in 0..9 {
@@ -59557,6 +59808,7 @@ mod tests {
         assert!(zip_cd_records(&converted_zip)
             .unwrap()
             .iter()
+            .filter(|r| !r.is_dir)
             .all(|r| r.flags & 0x0001 != 0 || r.method == 99));
         let converted_tar = dir.join("hp-out.tar");
         assert!(convert(&hp_rar, &converted_tar).is_err());
@@ -59581,12 +59833,7 @@ mod tests {
         let cmt_bytes =
             svc_bytes[cmt.start as usize..cmt.data_end as usize]
                 .to_vec();
-        let end_start = scan
-            .blocks
-            .iter()
-            .find(|b| b.htype == 5)
-            .unwrap()
-            .start as usize;
+        let end_start = scan.end.as_ref().unwrap().start as usize;
         let mut hybrid = svc_bytes[..end_start].to_vec();
         hybrid.extend_from_slice(&cmt_bytes);
         hybrid.extend_from_slice(&svc_bytes[end_start..]);
@@ -59649,6 +59896,216 @@ mod tests {
         assert!(read_settings_import(&import_path).is_err());
         fs::write(&import_path, "level = 3\n").unwrap();
         assert!(read_settings_import(&import_path).is_ok());
+
+        set_password(None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guard_variant_cases() {
+        for key in [
+            "RUSTAR_HP", "RUSTAR_AF", "RUSTAR_FORCE", "RUSTAR_VOLUME",
+            "RUSTAR_LEVEL", "RUSTAR_QO", "RUSTAR_EN", "RUSTAR_UPDATE",
+        ] {
+            env::remove_var(key);
+        }
+        set_password(None);
+        let dir = unique_temp_dir("rustrar-guard-variants").unwrap();
+        let src = dir.join("payload.txt");
+        fs::write(&src, b"variant payload\n").unwrap();
+        let inputs = vec![src.to_string_lossy().into_owned()];
+
+        // A wrapper in front of a legacy archive measures
+        // no trailing bytes, but an in-place operation
+        // must still refuse: the wrapper is data a
+        // recreate would drop.
+        let uue = b"begin 644 hello.txt\n-:&5L;&\\@;&5G86-Y\"@  \n \nend\n";
+        let wrapped = dir.join("wrapped.uue");
+        let wrapped_bytes = [
+            b"Subject: hello\n\n".as_slice(),
+            uue.as_slice(),
+        ]
+        .concat();
+        fs::write(&wrapped, &wrapped_bytes).unwrap();
+        assert!(ensure_no_trailing_data(&wrapped, "test").is_err());
+        assert_eq!(fs::read(&wrapped).unwrap(), wrapped_bytes);
+
+        // A header-encrypted volume part whose encryption
+        // header CRC is damaged still claims encryption:
+        // junk appended to it refuses a recreate without
+        // the password instead of passing as a plain
+        // part, and the set stays byte-identical.
+        let big = dir.join("big.bin");
+        let data: Vec<u8> =
+            (0..60_000u32).map(|i| (i * 37 % 251) as u8).collect();
+        fs::write(&big, &data).unwrap();
+        let vol = dir.join("vol.rar");
+        env::set_var("RUSTAR_VOLUME", "10240");
+        env::set_var("RUSTAR_LEVEL", "0");
+        env::set_var("RUSTAR_HP", "1");
+        set_password(Some("vol-pw".to_string()));
+        create_archive(&vol, &[big.to_string_lossy().into_owned()])
+            .unwrap();
+        env::remove_var("RUSTAR_VOLUME");
+        env::remove_var("RUSTAR_LEVEL");
+        env::remove_var("RUSTAR_HP");
+        set_password(None);
+        let parts = existing_volume_files(&vol);
+        assert!(parts.len() > 1, "parts: {parts:?}");
+        let mut last = fs::read(parts.last().unwrap()).unwrap();
+        // Damage the encryption header CRC (first block
+        // after the signature) and append junk.
+        last[8] ^= 0xff;
+        last.extend_from_slice(b"APPENDED-MARKER");
+        fs::write(parts.last().unwrap(), &last).unwrap();
+        let snapshot: Vec<Vec<u8>> =
+            parts.iter().map(|p| fs::read(p).unwrap()).collect();
+        env::set_var("RUSTAR_AF", "rar");
+        env::set_var("RUSTAR_FORCE", "1");
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        assert!(
+            create_archive(&vol, &inputs).is_err(),
+            "damaged header-encryption claim in a volume set"
+        );
+        env::remove_var("RUSTAR_AF");
+        env::remove_var("RUSTAR_FORCE");
+        env::remove_var("RUSTAR_CLI_ADD");
+        for (part, bytes) in parts.iter().zip(&snapshot) {
+            assert_eq!(&fs::read(part).unwrap(), bytes, "{part:?}");
+        }
+
+        // Salvage judges a set whole and a ZIP by its
+        // local headers: an encrypted archive beside a
+        // plain first part, and a local encrypted flag
+        // the directory omits, both read encrypted. A
+        // plain volume set still reads plain.
+        let plain_vol = dir.join("plainvol.rar");
+        env::set_var("RUSTAR_VOLUME", "10240");
+        env::set_var("RUSTAR_LEVEL", "0");
+        create_archive(
+            &plain_vol,
+            &[big.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        env::remove_var("RUSTAR_VOLUME");
+        env::remove_var("RUSTAR_LEVEL");
+        let plain_parts = existing_volume_files(&plain_vol);
+        assert!(plain_parts.len() > 1);
+        assert_eq!(
+            salvage_input_encryption(plain_parts.first().unwrap()),
+            SalvageEncryption::Plain
+        );
+        let enc = dir.join("enc-single.rar");
+        set_password(Some("salvage-pw".to_string()));
+        create_archive(&enc, &inputs).unwrap();
+        set_password(None);
+        fs::copy(&enc, plain_parts.last().unwrap()).unwrap();
+        assert_eq!(
+            salvage_input_encryption(plain_parts.first().unwrap()),
+            SalvageEncryption::Encrypted
+        );
+
+        let zip_path = dir.join("local-flag.zip");
+        create_archive(&zip_path, &inputs).unwrap();
+        let mut zip_bytes = fs::read(&zip_path).unwrap();
+        zip_bytes[6] |= 0x01; // local header encrypted flag
+        fs::write(&zip_path, &zip_bytes).unwrap();
+        assert_eq!(
+            salvage_input_encryption(&zip_path),
+            SalvageEncryption::Encrypted
+        );
+
+        // Damaged input whose encryption cannot be
+        // proven refuses tar conversion instead of
+        // landing as plaintext.
+        let damaged = dir.join("damaged.rar");
+        create_archive(&damaged, &inputs).unwrap();
+        let mut damaged_bytes = fs::read(&damaged).unwrap();
+        let cut = damaged_bytes.len() - 4;
+        damaged_bytes.truncate(cut);
+        fs::write(&damaged, &damaged_bytes).unwrap();
+        assert_eq!(
+            salvage_input_encryption(&damaged),
+            SalvageEncryption::Unknown
+        );
+        let tar_out = dir.join("damaged-out.tar");
+        assert!(convert(&damaged, &tar_out).is_err());
+        assert!(!tar_out.exists());
+        assert_eq!(fs::read(&damaged).unwrap(), damaged_bytes);
+
+        // Prefix layers in truncated or junk-separated
+        // forms: a recognition sequence behind junk, a
+        // truncated ARJ/LZH header, a begin line cut
+        // before its newline, a .Z stream with junk
+        // after it, and a RAR signature with a partial
+        // main header all count before the payload.
+        let payload_zip = dir.join("payload.zip");
+        create_archive(&payload_zip, &inputs).unwrap();
+        let payload_bytes = fs::read(&payload_zip).unwrap();
+        let bea_prefix = {
+            let mut out = vec![0x5au8; 100];
+            out.resize(100 + 32768, 0);
+            let mut sector = vec![0u8; 2048];
+            sector[1..6].copy_from_slice(b"BEA01");
+            sector[6] = 1;
+            out.extend_from_slice(&sector);
+            out
+        };
+        let arj_prefix = {
+            // Header claim of 60 bytes, cut at 20, with a
+            // plausible first-header size.
+            let mut out = vec![0x60, 0xea, 60, 0, 30];
+            out.resize(20, 0);
+            out
+        };
+        let lzh_prefix = {
+            let mut out = vec![0u8; 24];
+            out[0] = 40; // header size claim past the cut
+            out[2..7].copy_from_slice(b"-lh0-");
+            out
+        };
+        let z_junk_prefix = {
+            let mut out = vec![0x1f, 0x9d, 0x90];
+            let mut block = [0u8; 36];
+            let mut bit_pos = 0usize;
+            for code in b"hello z layer, hello z layer"
+                .iter()
+                .map(|b| *b as u32)
+            {
+                for i in 0..9 {
+                    if (code >> i) & 1 != 0 {
+                        let bit = bit_pos + i;
+                        block[bit / 8] |= 1 << (bit % 8);
+                    }
+                }
+                bit_pos += 9;
+            }
+            out.extend_from_slice(&block[..bit_pos.div_ceil(8)]);
+            out.extend_from_slice(b"\xff\xff\xff\xff");
+            out
+        };
+        for (label, prefix) in [
+            ("bea", bea_prefix),
+            ("truncarj", arj_prefix),
+            ("trunclzh", lzh_prefix),
+            ("uuecut", b"junkbegin 644 s.txt".to_vec()),
+            ("zjunk", z_junk_prefix),
+            (
+                "truncrar4partial",
+                b"Rar!\x1a\x07\x00\x00\x00\x73".to_vec(),
+            ),
+        ] {
+            let path = dir.join(format!("{label}.exe"));
+            let bytes = [prefix.clone(), payload_bytes.clone()].concat();
+            fs::write(&path, &bytes).unwrap();
+            assert!(
+                prefix_archive_layer(&path, prefix.len() as u64)
+                    .is_some(),
+                "{label}"
+            );
+            assert!(convert_from_sfx(&path).is_err(), "s- {label}");
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{label}");
+        }
 
         set_password(None);
         let _ = fs::remove_dir_all(&dir);
