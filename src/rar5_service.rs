@@ -62,7 +62,8 @@ use std::path::Path;
 
 use crate::{
     bad, check_cancel, crc32, read_exact_at, remove_staged_file_id,
-    rename_preserving_mode, sibling_temp_file, stable_file_identity,
+    rename_preserving_mode, sibling_temp_file, sign_footer_claim,
+    stable_file_identity,
 };
 
 // ----------------------------------------------------------------
@@ -1828,17 +1829,11 @@ fn has_trailing_trailer(path: &Path, trailing_start: u64, file_len: u64) -> bool
             break;
         }
         let mut stripped = false;
-        if len >= 56 {
-            let mut footer = [0u8; 56];
-            if read_exact_at(&mut f, len - 56, &mut footer).is_ok()
-                && &footer[..16] == b"RUSTAR-SIGN-001!"
-            {
-                let orig = u64::from_le_bytes(footer[16..24].try_into().unwrap());
-                if orig >= trailing_start && orig + 56 == len {
-                    len = orig;
-                    stripped = true;
-                    found = true;
-                }
+        if let Some((orig, size)) = sign_footer_claim(&mut f, len) {
+            if orig >= trailing_start && orig.checked_add(size) == Some(len) {
+                len = orig;
+                stripped = true;
+                found = true;
             }
         }
         if !stripped && len >= 64 {
@@ -1890,16 +1885,10 @@ fn trailer_stack_inner_len(
     let mut layers = 0usize;
     while len > start && layers < 8 {
         let mut stripped = false;
-        if len >= 56 {
-            let mut footer = [0u8; 56];
-            if read_exact_at(f, len - 56, &mut footer).is_ok()
-                && &footer[..16] == b"RUSTAR-SIGN-001!"
-            {
-                let orig = u64::from_le_bytes(footer[16..24].try_into().unwrap());
-                if orig >= start && orig + 56 == len {
-                    len = orig;
-                    stripped = true;
-                }
+        if let Some((orig, size)) = sign_footer_claim(f, len) {
+            if orig >= start && orig.checked_add(size) == Some(len) {
+                len = orig;
+                stripped = true;
             }
         }
         if !stripped && len >= 64 {
