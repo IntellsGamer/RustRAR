@@ -1332,20 +1332,26 @@ impl Archive {
         // `rar5_keys_charged`) and cannot restart it. An
         // already-cached derivation costs no work, so it
         // charges neither budget again.
-        if !crate::rar5_kdf_cached(password, salt, kdf) {
+        // The per-archive total commits only once the
+        // derivation actually runs: a derivation refused
+        // by an aggregate budget did no work, so it must
+        // not spend this budget either.
+        let archive_work = if crate::rar5_kdf_cached(password, salt, kdf) {
+            self.kdf_work
+        } else {
             let work = crate::rar5_kdf_work(kdf);
-            self.kdf_work = self
-                .kdf_work
+            self.kdf_work
                 .checked_add(work)
                 .filter(|total| *total <= 1 << 26)
                 .ok_or_else(|| {
                     corrupt("encryption key derivation work limit exceeded")
-                })?;
-        }
+                })?
+        };
         let (key, hash_key, check) =
             crate::rar5_keys_charged(password, salt, kdf).ok_or_else(|| {
                 corrupt("encryption key derivation work limit exceeded")
             })?;
+        self.kdf_work = archive_work;
         let keys = Keys { key, hash_key, check };
         if self.key_cache.len() >= 64 {
             // Evicted keys wipe themselves on drop.
@@ -4220,11 +4226,13 @@ mod enc_tests {
             build_encrypted(&dir, &[("a.bin", &data, &data, 0, false)], true);
         {
             let _operation = crate::KdfOperationGuard::begin();
-            // Spend all but 1024 units of the operation
-            // budget, as earlier archives or workers in the
-            // same operation would have.
+            // Spend all but one count-10 derivation of the
+            // operation budget (2^10 key rounds plus the
+            // hash-key and check rounds past them), as
+            // earlier archives or workers in the same
+            // operation would have.
             assert!(crate::charge_kdf_operation(
-                crate::KDF_OPERATION_LIMIT - 1024
+                crate::KDF_OPERATION_LIMIT - crate::rar5_kdf_work(10)
             ));
             let mut ar = Archive::open_with_password(
                 &archive,
@@ -4244,9 +4252,13 @@ mod enc_tests {
             )
             .unwrap();
             assert!(ar2.keys_for(&[2u8; 16], 0).is_err());
-            // A worker thread charges the same total.
+            // A worker thread carrying the operation
+            // context charges the same total.
             let worker_archive = archive.clone();
+            let context = crate::kdf_operation_context().unwrap();
             let worker = std::thread::spawn(move || {
+                let _installed =
+                    crate::install_kdf_operation_context(Some(context));
                 let mut ar = Archive::open_with_password(
                     &worker_archive,
                     Some(PW.to_string()),

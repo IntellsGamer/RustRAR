@@ -11869,6 +11869,7 @@ fn view_entry_worker(
         unsafe { (*app).last_view_file.clone() }
     } else {
         None
+    };
     // Reuse only the tracked folder this process
     // created for the previous view, proven by
     // identity at reuse time.
@@ -11882,7 +11883,6 @@ fn view_entry_worker(
                 .and_then(|(_, identity)| *identity)
         }
     });
-    };
     let outcome = run_worker(owner, "Opening file", move |_cancel| {
         let _guard = EnvGuard::new();
         let result = (|| -> Result<(PathBuf, PathBuf, Option<(u64, u64)>), String> {

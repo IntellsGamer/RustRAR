@@ -12344,6 +12344,59 @@ fn ini_default_switches(raw_args: &[String]) -> io::Result<Vec<String>> {
     Ok(ini_sources(raw_args)?.switches)
 }
 
+/// Change switches that come from argv/ini only. Ambient
+/// values must never make `ch archive` lock/convert/protect
+/// it, and a value one operation's parser or repack path
+/// sets must never decide the next operation in the same
+/// process: `run` scrubs these on entry and clears them
+/// again on exit.
+const CHANGE_SWITCH_ENV: &[&str] = &[
+    "RUSTAR_RR",
+    "RUSTAR_QO",
+    "RUSTAR_LOCK",
+    "RUSTAR_SFX",
+    "RUSTAR_SFX_MODULE",
+    "RUSTAR_COMMENT_FILE",
+    "RUSTAR_COMMENT_STDIN",
+    "RUSTAR_COMMENT_TEXT",
+    // Internal byte-exact comment restore, set only by
+    // the repack path itself after the entry scrub: an
+    // ambient value would splice an arbitrary file's
+    // bytes into the next created RAR archive's comment.
+    "RUSTAR_COMMENT_BYTES_FILE",
+    // Header encryption comes from -hp (argv or ini)
+    // only: an ambient RUSTAR_HP would encrypt headers
+    // nobody asked to encrypt, and an ambient plain-tmp
+    // marker would silently downgrade a real -hp to
+    // readable names. Both are set by the switch parser
+    // and the volume build after the entry scrub.
+    "RUSTAR_HP",
+    "RUSTAR_HENC_PLAIN_TMP",
+    "RUSTAR_HENC_ENCRYPT_AFTER_POST",
+];
+
+/// Operation-scoped state for one `run`: the change
+/// switches above and the held password belong to the
+/// operation that set them. On exit the switches are
+/// cleared and the password held before the operation
+/// (with its provenance, so an environment password
+/// still refuses an elevated relaunch) is handed back,
+/// instead of either leaking into whatever runs next in
+/// this process.
+struct RunOperationGuard {
+    password: (Option<String>, bool),
+}
+
+impl Drop for RunOperationGuard {
+    fn drop(&mut self) {
+        for key in CHANGE_SWITCH_ENV {
+            env::remove_var(key);
+        }
+        let (pw, env_supplied) = std::mem::take(&mut self.password);
+        restore_password_with_provenance(pw, env_supplied);
+    }
+}
+
 fn run(raw_args: &[String]) -> io::Result<()> {
     reset_cancel();
     // One CLI invocation is one operation for the aggregate
@@ -12359,6 +12412,9 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         std::sync::atomic::Ordering::Relaxed,
     );
     scrub_env_password();
+    let _operation_state = RunOperationGuard {
+        password: password_with_provenance(),
+    };
     // SFX-form arguments on a payload executable are an
     // installer run with overrides (-s, -d<path>, -o+,
     // -p<password>), not CLI switches: -s is not solid
@@ -12386,32 +12442,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             return run_sfx_stub_argv(&exe, &argv);
         }
     }
-    // Change switches come from argv/ini only. Ambient values
-    // must never make `ch archive` lock/convert/protect it.
-    for key in [
-        "RUSTAR_RR",
-        "RUSTAR_QO",
-        "RUSTAR_LOCK",
-        "RUSTAR_SFX",
-        "RUSTAR_SFX_MODULE",
-        "RUSTAR_COMMENT_FILE",
-        "RUSTAR_COMMENT_STDIN",
-        "RUSTAR_COMMENT_TEXT",
-        // Internal byte-exact comment restore, set only by
-        // the repack path itself after this scrub: an ambient
-        // value would splice an arbitrary file's bytes into
-        // the next created RAR archive's comment.
-        "RUSTAR_COMMENT_BYTES_FILE",
-        // Header encryption comes from -hp (argv or ini)
-        // only: an ambient RUSTAR_HP would encrypt headers
-        // nobody asked to encrypt, and an ambient plain-tmp
-        // marker would silently downgrade a real -hp to
-        // readable names. Both are set by the switch parser
-        // and the volume build after this scrub.
-        "RUSTAR_HP",
-        "RUSTAR_HENC_PLAIN_TMP",
-        "RUSTAR_HENC_ENCRYPT_AFTER_POST",
-    ] {
+    for key in CHANGE_SWITCH_ENV {
         env::remove_var(key);
     }
     let mut with_defaults: Vec<String> = ini_default_switches(raw_args)?;
@@ -51552,8 +51583,22 @@ pub(crate) fn rar5_keys_charged(
     // operation total, so reopening an archive, parallel
     // workers, retries and further archives in one
     // operation cannot each restart the budget. A cached
-    // derivation above returns before either charge.
+    // derivation above returns before either charge. A
+    // derivation the operation budget refuses did no
+    // work, so its aggregate charge is handed back
+    // instead of spending both budgets on a refusal.
     if !charge_kdf_operation(work) {
+        match kdf_operation_context() {
+            Some(context) => {
+                context
+                    .rar5_work
+                    .fetch_sub(work, std::sync::atomic::Ordering::SeqCst);
+            }
+            None => RAR5_KDF_STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                state.work = state.work.saturating_sub(work);
+            }),
+        }
         return None;
     }
     let keys = rar5_keys(password, salt, kdf);
