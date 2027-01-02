@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.47-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.48-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -55,7 +55,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.47 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.48 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -63,9 +63,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.47-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.47/RustRAR-10.8.47-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.47-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.47/RustRAR-10.8.47-Portable.zip) |
-| **Source** | [RustRAR-10.8.47-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.47/RustRAR-10.8.47-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.48-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.48/RustRAR-10.8.48-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.48-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.48/RustRAR-10.8.48-Portable.zip) |
+| **Source** | [RustRAR-10.8.48-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.48/RustRAR-10.8.48-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -80,87 +80,56 @@ context-menu cascade. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
 
+## What's new in 10.8.48
+
+- **Damaged and disguised archives fail closed.**
+  Truncated files, archives glued together or hidden
+  behind other data, and hybrid disc images are now
+  recognized for what they are and refused or reported
+  incomplete, instead of reading as clean. Salvaging a
+  damaged archive says so when part of it had to be
+  dropped.
+- **Encryption stays encryption.** Salvaging or
+  converting an encrypted archive never quietly turns
+  it into a plain one, header encryption (`-hp`) always
+  hides the file names, and every part of a 7z archive
+  gets its own fresh salt and IV. A password vault
+  reached through a link is refused instead of followed.
+- **Work limits cover the whole operation.** Forged
+  archives that demand endless password hashing or
+  validation are stopped by one shared budget across
+  every archive, entry and retry in the operation, so
+  reopening a file cannot restart the allowance.
+- **Decisions apply to the file you saw.** Renames,
+  archive information actions and dialog choices are
+  checked against the exact archive version that was
+  listed; if the file changed underneath, the operation
+  refuses instead of acting on different bytes.
+- **Releases carry their source.** Each release now
+  publishes the Source archive built from the same
+  tagged commit as the installer and portable builds,
+  and re-running a release never replaces published
+  files with different ones.
+
 ## What's new in 10.8.47
 
-- **Volume, legacy and prefix recreates proven.**
-  Header-encrypted volume sets, legacy containers with
-  appended or prefixed data, and truncated prefixes
-  refuse unverified recreates byte-identical; salvage
-  of encrypted archives stays encrypted, and convert
-  keeps header encryption and alternate directory trees
-  from being dropped silently.
-- **Convert, rename and dialogs bound to validated
-  bytes.** Convert output, rename identity, settings
-  snapshots and dialog state are digest-bound to the
-  version that was validated, so a swap mid-operation
-  refuses instead of applying a decision to different
-  bytes; nested symlink entries, partial bundles and
-  shortcut fields refuse whole.
-- **Secrets and the vault confined further.** Secret
-  detection covers camelCase, cookie, token and URL
-  credential forms in settings, ambient variables and
-  both SFX stubs; master-password aliases in the
-  environment and arguments are scrubbed, elevated
-  stub launches refuse mapped-environment paths, and
-  vault updates are serialized under a lock that a
-  planted link cannot redirect.
-- **Validation and key derivation budgeted.**
-  Validation work, 7z and RAR5 key derivation, and
-  long passwords run under aggregate budgets; forged
-  ISO/UDF images (including under a `.udf` name),
-  hybrid service locators and partial settings imports
-  refuse instead of reading as clean.
-- **Release assets bound to the tagged commit.**
-  Published assets must come from a successful build
-  of the commit the release tag points at, with the
-  built version matching the tag, and re-running a
-  release cannot replace published assets with
-  different bytes.
-
-## What's new in 10.8.46
-
-- **Header-encrypted and prefixed payloads proven.**
-  Header-encrypted RAR4 and RAR5 payloads, including
-  behind an SFX prefix, are walked with password proof
-  and header CRCs before Setup, protect, recovery
-  removal or strip trusts them; appended junk, volume
-  and locked forms refuse byte-identical. Prefix
-  candidate scans run under count and byte budgets, and
-  an inconclusive flood refuses instead of reading as
-  no payload.
-- **Vault, lists, salvage and bare stems bounded.**
-  The password vault, saved passwords, secret input
-  lines and list expansion are size- and count-budgeted
-  before derivation or allocation; salvage copies stop
-  at declared entry sizes, duplicate renaming is
-  linear, bare-stem scans are budgeted, and release
-  assets must match the version that was built.
-  Salvage of encrypted RAR, 7z and garbled legacy
-  archives stays encrypted instead of downgrading.
-- **Convert and scan snapshot the input.** Convert
-  validates forged, duplicate, colliding, link and
-  special entries, digest-snapshots input and parts,
-  builds staged beside the destination, verifies the
-  product, and installs only then; locked or
-  trailer-carrying archives refuse in-place convert.
-  Disk-image output formats refuse up front, forged
-  ISO/UDF structures refuse, and scan refuses a clean
-  verdict over an unexamined alternate directory tree.
-- **Secrets, KDF and service state confined.** Ambient
-  secret variables and credential aliases are scrubbed
-  from every child process, forged key-derivation
-  counts refuse before derivation under an aggregate
-  budget, duplicate or hybrid service blocks are
-  canonicalized or refused instead of copied, rename
-  is bound to the listed archive identity, and
-  `-ierr` routes operation messages to stderr.
-- **Import, rendering and legacy gaps closed.**
-  Settings import parses one bounded snapshot, 7z
-  header encryption follows the explicit choice,
-  long errors fall back to a growing message box,
-  list charsets honor explicit selection, UUE names
-  and terminators parse strictly, and every workflow
-  is manual-dispatch only.
+- Volume sets, legacy formats and archives with data
+  added before or after them refuse unverified
+  rewrites, and salvage of an encrypted archive stays
+  encrypted.
+- Convert, rename and dialogs act on the exact bytes
+  that were validated; a file swapped mid-operation
+  refuses instead of being acted on.
+- Passwords and other secrets are kept out of settings
+  snapshots, child processes and both self-extracting
+  stubs, and vault updates cannot be redirected by a
+  planted link.
+- Forged disc images and partial settings imports
+  refuse instead of reading as clean, and password
+  hashing runs under a shared work budget.
+- Release files must come from a successful build of
+  the tagged commit, and cannot be replaced with
+  different bytes afterwards.
 
 ## Screenshots
 
@@ -757,4 +726,4 @@ unar 1.10.1 fails one compressed-RAR corpus file that the other
 readers extract byte-identical, which the script reports as an
 unar decoder limit rather than a failure.
 
-Version 10.8.47.
+Version 10.8.48.
