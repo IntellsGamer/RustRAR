@@ -73,8 +73,9 @@ loses.
 With its file-associations component selected (the default), the
 installer registers RustRAR in "Open with" and **Settings → Default
 apps** for the archive extensions it handles — ZIP, 7z, RAR, TAR and
-its compressed forms, GZ, BZ2, XZ, ZST, and the unpack-only legacy
-types (ISO, CAB, ARJ, LZH, UUE, Z) among others — and claims the
+its compressed forms (including TBZ), GZ, BZ2, XZ, ZST, and the
+unpack-only legacy types (ISO, UDF, CAB, ARJ, LZH, LHA, UUE, UU, Z)
+among others — and claims the
 machine-wide defaults for them outright. It also adds the Explorer
 context-menu cascade. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
@@ -314,7 +315,8 @@ working:
 
 Environment variables for an operation use the `RUSTAR_` prefix
 (for example `RUSTAR_CONFIG`, `RUSTAR_VAULT`,
-`RUSTAR_MASTER_PASSWORD`, `RUSTAR_MAX_TOTAL_BYTES`); the
+`RUSTAR_PASSWORD`, `RUSTAR_MASTER_PASSWORD`,
+`RUSTAR_MAX_TOTAL_BYTES`); the
 front-end theme choice uses `RUSTRAR_THEME`. The two spellings
 are deliberate and are not interchangeable.
 
@@ -353,7 +355,8 @@ The familiar archive manager, rebuilt in Rust. Free for everyone, forever.
   component is selected (the default), RustRAR is registered in
   "Open with" and Settings > Default apps for the archive extensions
   it handles (ZIP, 7z, RAR, TAR/TGZ and the other compressed TAR
-  forms, GZ, BZ2, XZ, ZST, ISO, CAB, ARJ, LZH, JAR, ZIPX, UUE, Z,
+  forms (including TBZ), GZ, BZ2, XZ, ZST, ISO, UDF, CAB, ARJ, LZH,
+  LHA, JAR, ZIPX, UUE, UU, Z,
   REV, 001 and more), and the installer claims the machine-wide
   extension defaults outright; it never overrides your per-user
   choice, which Windows may still ask you to confirm once in the
@@ -465,7 +468,7 @@ CAB, ARJ, LZH and Z likewise by header magic, and
 ISO/UDF by their volume descriptor sequences. Plain
 TAR is recognized by its `.tar` name, and a compressed
 TAR is told from a single-stream file by the TAR name
-(`.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`,
+(`.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tbz`, `.tar.xz`,
 `.txz`, `.tar.zst`, `.tzst`): a gzip-compressed TAR
 named only `.gz` is read as a single GZ stream, not as
 an archive of entries. A UUE entry is found by its
@@ -572,8 +575,12 @@ uncompressed contents plus a combined digest.
   authenticity trailer (key derived by PBKDF2-HMAC-SHA256 with a
   random per-signature salt; earlier unsalted trailers still verify);
   `verify` detects any modification or wrong password, and
-  `unsign` removes the trailer after verifying it. Signed ZIPs
-  still open normally in RustRAR, and signing stacks with the
+  `unsign` removes the trailer after verifying it. The password
+  may instead come from the `RUSTAR_PASSWORD` environment carrier
+  (scrubbed from the environment at startup, so child processes
+  never inherit it); `verify` and `unsign` take it the same way.
+  Signed ZIPs still open normally in RustRAR, and signing stacks
+  with the
   recovery record.
 - `rustrar estimate <files...>` predicts ZIP size by deflating
   head/middle/tail samples; the GUI shows the estimate before create.

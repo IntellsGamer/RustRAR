@@ -345,23 +345,62 @@ impl<R: Read> BitReaderMsb<R> {
 }
 
 /// LZX bit reader: bits are consumed MSB-first from 16-bit
-/// little-endian words.
-struct BitReaderLzx<'a> {
-    data: &'a [u8],
-    pos: usize,
+/// little-endian words. The compressed bytes are pulled from
+/// `inner` as they are needed, so a folder of any size decodes
+/// in bounded memory; `stream_len` is the declared compressed
+/// size the pull is measured against. Bytes past the end read
+/// as zero, like the original decoder; the caller bounds the
+/// overrun through the expected output size and `exhausted`.
+struct BitReaderLzx<R: Read> {
+    inner: R,
+    stream_len: u64,
+    /// Logical byte position, counting bytes already loaded
+    /// into the bit buffer and zero padding loaded past the
+    /// end of the stream.
+    pos: u64,
     buf: u32,
     bits: u32,
+    /// First pull error, surfaced by the caller at the next
+    /// check point; bit reads themselves stay infallible.
+    error: Option<io::Error>,
 }
 
-impl<'a> BitReaderLzx<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0, buf: 0, bits: 0 }
+impl<R: Read> BitReaderLzx<R> {
+    fn new(inner: R, stream_len: u64) -> Self {
+        Self { inner, stream_len, pos: 0, buf: 0, bits: 0, error: None }
+    }
+    fn take_error(&mut self) -> io::Result<()> {
+        match self.error.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+    /// One stream byte at the logical position, zero past the
+    /// declared end. Advances the position by one.
+    fn next_byte(&mut self) -> u8 {
+        let at = self.pos;
+        self.pos += 1;
+        if at >= self.stream_len || self.error.is_some() {
+            return 0;
+        }
+        let mut b = [0u8; 1];
+        match self.inner.read(&mut b) {
+            Ok(1) => b[0],
+            Ok(_) => {
+                self.error =
+                    Some(corrupt(Kind::Cab, "truncated LZX stream"));
+                0
+            }
+            Err(e) => {
+                self.error = Some(e);
+                0
+            }
+        }
     }
     fn fill(&mut self) {
         while self.bits <= 16 {
-            let lo = self.data.get(self.pos).copied().unwrap_or(0) as u32;
-            let hi = self.data.get(self.pos + 1).copied().unwrap_or(0) as u32;
-            self.pos += 2;
+            let lo = self.next_byte() as u32;
+            let hi = self.next_byte() as u32;
             self.buf |= (lo | (hi << 8)) << (16 - self.bits);
             self.bits += 16;
         }
@@ -377,31 +416,115 @@ impl<'a> BitReaderLzx<'a> {
         v
     }
     /// Discard bits up to the next 16-bit boundary (uncompressed
-    /// LZX blocks are byte aligned this way).
+    /// LZX blocks are byte aligned this way). A whole buffered
+    /// word stays buffered: it belongs to the raw data, and
+    /// `read_raw` drains it first, in original byte order.
     fn align16(&mut self) {
         let drop = self.bits % 16;
         self.buf <<= drop;
         self.bits -= drop;
-        // Any whole buffered words belong to the raw data: step
-        // the byte position back over them.
-        self.pos -= (self.bits / 8) as usize;
-        self.buf = 0;
-        self.bits = 0;
+        debug_assert!(self.bits == 0 || self.bits == 16);
     }
-    fn read_raw(&mut self, out: &mut [u8]) -> io::Result<()> {
-        debug_assert_eq!(self.bits, 0);
-        if self.pos + out.len() > self.data.len() {
+    /// Read raw bytes after `align16`. An odd length consumes
+    /// one pad byte past the data; that byte is returned so
+    /// the caller can judge its content.
+    fn read_raw(&mut self, out: &mut [u8]) -> io::Result<Option<u8>> {
+        debug_assert!(self.bits == 0 || self.bits == 16);
+        if self.pos - (self.bits / 8) as u64 + out.len() as u64
+            > self.stream_len
+        {
             return Err(bad("truncated LZX uncompressed block"));
         }
-        out.copy_from_slice(&self.data[self.pos..self.pos + out.len()]);
-        self.pos += out.len();
-        if out.len() % 2 == 1 {
-            self.pos += 1; // padded to an even boundary
+        let mut done = 0;
+        if self.bits == 16 {
+            // The buffered word in original byte order:
+            // low byte first, then high byte.
+            let word = self.buf >> 16;
+            self.buf = 0;
+            self.bits = 0;
+            if done < out.len() {
+                out[done] = (word & 0xff) as u8;
+                done += 1;
+            }
+            if done < out.len() {
+                out[done] = (word >> 8) as u8;
+                done += 1;
+            } else if out.len() % 2 == 1 {
+                // The high byte is the odd length's pad byte.
+                self.take_error()?;
+                return Ok(Some((word >> 8) as u8));
+            }
         }
-        Ok(())
+        while done < out.len() {
+            out[done] = self.next_byte();
+            done += 1;
+        }
+        self.take_error()?;
+        if out.len() % 2 == 1 {
+            // Padded to an even boundary; a pad position past
+            // the declared stream carries no byte to judge.
+            let pad_at = self.pos;
+            let pad = self.next_byte();
+            self.take_error()?;
+            return Ok((pad_at < self.stream_len).then_some(pad));
+        }
+        Ok(None)
     }
     fn exhausted(&self) -> bool {
-        self.pos >= self.data.len() + 2 && self.bits == 0
+        self.pos >= self.stream_len + 2 && self.bits == 0
+    }
+    /// Bytes the decoded stream occupies, rounded up to the
+    /// byte holding its last bit.
+    fn consumed_ceil(&self) -> u64 {
+        let loaded_bits = self.pos.min(self.stream_len) * 8;
+        let consumed_bits = loaded_bits.saturating_sub(self.bits as u64);
+        consumed_bits.div_ceil(8).min(self.stream_len)
+    }
+    /// True when a buffered bit past the consumed length is
+    /// set: nonzero content the stream never accounted for.
+    /// Bits inside the last consumed byte are alignment
+    /// padding and do not count.
+    fn buffered_trailing_nonzero(&self) -> bool {
+        let loaded_bits = self.pos.min(self.stream_len) * 8;
+        let consumed_bits = loaded_bits.saturating_sub(self.bits as u64);
+        let skip = self.consumed_ceil() * 8 - consumed_bits;
+        if skip >= self.bits as u64 {
+            return false;
+        }
+        // The buffered bits sit at the top of `buf`; drop the
+        // `skip` padding bits and test what remains.
+        (self.buf << skip) != 0
+    }
+    /// Drain the rest of the stream, pulling every remaining
+    /// byte through the source (so per-block checksums in the
+    /// source still validate). With `strict`, any nonzero
+    /// byte past the consumed length is an error.
+    fn drain_rest(&mut self, strict: bool) -> io::Result<()> {
+        if strict && self.buffered_trailing_nonzero() {
+            return Err(corrupt(
+                Kind::Cab,
+                "LZX folder carries data past the compressed stream",
+            ));
+        }
+        // Bytes already loaded into the bit buffer were
+        // judged above; the rest is still in the source.
+        let mut remaining = self.stream_len.saturating_sub(self.pos);
+        let mut chunk = [0u8; 8192];
+        while remaining > 0 {
+            let want = remaining.min(chunk.len() as u64) as usize;
+            let n = self.inner.read(&mut chunk[..want])?;
+            if n == 0 {
+                return Err(corrupt(Kind::Cab, "truncated LZX stream"));
+            }
+            if strict && chunk[..n].iter().any(|b| *b != 0) {
+                return Err(corrupt(
+                    Kind::Cab,
+                    "LZX folder carries data past the compressed stream",
+                ));
+            }
+            remaining -= n as u64;
+        }
+        Ok(())
     }
 }
 
@@ -1360,10 +1483,9 @@ pub fn compressed_content_clean(
                 continue;
             }
             seen.push(key);
-            let Ok(blocks) = cab_blocks(folder) else {
+            let Ok((span, _)) = cab_folder_totals(folder) else {
                 return false;
             };
-            let span: u64 = blocks.iter().map(|(_, n)| *n as u64).sum();
             if let Err(e) = cab_copy(folder, 0, span, &mut io::sink(), true) {
                 if is_trailing_data_error(&e) {
                     return false;
@@ -2871,37 +2993,132 @@ fn cab_parse(path: &Path) -> io::Result<Vec<Parsed>> {
     Ok(entries)
 }
 
-/// Read one folder's CFDATA blocks across every cabinet
-/// segment: (compressed payload, uncompressed size).
-fn cab_blocks(folder: &CabFolderRef) -> io::Result<Vec<(Vec<u8>, u16)>> {
-    let mut blocks = Vec::new();
+/// One folder's CFDATA blocks across every cabinet segment,
+/// yielded one at a time: (compressed payload, uncompressed
+/// size). A payload is at most 64 KiB by the format's u16
+/// size field, so decoding a folder of any size holds one
+/// block plus the decoder's own window, never the folder.
+struct CabBlockReader<'a> {
+    folder: &'a CabFolderRef,
+    segment: usize,
+    file: Option<File>,
+    pos: u64,
+    remaining: u16,
+}
+
+impl<'a> CabBlockReader<'a> {
+    fn new(folder: &'a CabFolderRef) -> Self {
+        Self { folder, segment: 0, file: None, pos: 0, remaining: 0 }
+    }
+
+    fn next_block(&mut self) -> io::Result<Option<(Vec<u8>, u16)>> {
+        loop {
+            if self.remaining == 0 {
+                let Some(segment) = self.folder.segments.get(self.segment)
+                else {
+                    return Ok(None);
+                };
+                self.file = Some(File::open(&segment.path)?);
+                self.pos = segment.data_offset;
+                self.remaining = segment.blocks;
+                self.segment += 1;
+                continue;
+            }
+            let segment = &self.folder.segments[self.segment - 1];
+            let file = self.file.as_mut().expect("segment file open");
+            let mut dh = [0u8; 8];
+            read_at(file, self.pos, &mut dh).map_err(|_| {
+                corrupt(Kind::Cab, "truncated data block header")
+            })?;
+            let csum = u32le(&dh[0..4]);
+            let cb_data = u16le(&dh[4..6]) as usize;
+            let cb_uncomp = u16le(&dh[6..8]);
+            let mut payload = vec![0u8; segment.data_reserve + cb_data];
+            read_at(file, self.pos + 8, &mut payload)
+                .map_err(|_| corrupt(Kind::Cab, "truncated data block"))?;
+            if csum != 0 {
+                // Checksum covers cbData..end of block. The
+                // header part is a whole number of checksum
+                // words, so the two parts chain directly.
+                let seed = cab_checksum(&dh[4..8], 0);
+                if cab_checksum(&payload, seed) != csum {
+                    return Err(corrupt(
+                        Kind::Cab,
+                        "data block checksum mismatch",
+                    ));
+                }
+            }
+            self.pos += 8 + payload.len() as u64;
+            self.remaining -= 1;
+            payload.drain(..segment.data_reserve);
+            return Ok(Some((payload, cb_uncomp)));
+        }
+    }
+}
+
+/// The folder's declared totals, from block headers alone:
+/// (uncompressed size, compressed payload size). Knowing the
+/// uncompressed total before decoding keeps the entry slice
+/// check ahead of any output, and the compressed total is
+/// the length of the stream an LZX folder decodes from.
+fn cab_folder_totals(folder: &CabFolderRef) -> io::Result<(u64, u64)> {
+    let mut total_uncomp = 0u64;
+    let mut total_comp = 0u64;
     for segment in &folder.segments {
         let mut file = File::open(&segment.path)?;
         let mut pos = segment.data_offset;
         for _ in 0..segment.blocks {
-        let mut dh = [0u8; 8];
-        read_at(&mut file, pos, &mut dh)
-            .map_err(|_| corrupt(Kind::Cab, "truncated data block header"))?;
-        let csum = u32le(&dh[0..4]);
-        let cb_data = u16le(&dh[4..6]) as usize;
-        let cb_uncomp = u16le(&dh[6..8]);
-        let mut payload = vec![0u8; segment.data_reserve + cb_data];
-        read_at(&mut file, pos + 8, &mut payload)
-            .map_err(|_| corrupt(Kind::Cab, "truncated data block"))?;
-        if csum != 0 {
-            // Checksum covers cbData..end of block.
-            let mut covered = Vec::with_capacity(4 + payload.len());
-            covered.extend_from_slice(&dh[4..8]);
-            covered.extend_from_slice(&payload);
-            if cab_checksum(&covered, 0) != csum {
-                return Err(corrupt(Kind::Cab, "data block checksum mismatch"));
-            }
-        }
-        blocks.push((payload[segment.data_reserve..].to_vec(), cb_uncomp));
-        pos += 8 + payload.len() as u64;
+            let mut dh = [0u8; 8];
+            read_at(&mut file, pos, &mut dh).map_err(|_| {
+                corrupt(Kind::Cab, "truncated data block header")
+            })?;
+            let cb_data = u16le(&dh[4..6]) as u64;
+            total_comp += cb_data;
+            total_uncomp += u16le(&dh[6..8]) as u64;
+            pos += 8 + segment.data_reserve as u64 + cb_data;
         }
     }
-    Ok(blocks)
+    Ok((total_uncomp, total_comp))
+}
+
+/// A folder's compressed payloads as one byte stream, for
+/// the LZX decoder, whose stream runs across block
+/// boundaries. One block is held at a time; loading a block
+/// validates its checksum, so draining the stream to its
+/// end validates every block even when the decoder stops
+/// early.
+struct CabFolderReader<'a> {
+    blocks: CabBlockReader<'a>,
+    current: Vec<u8>,
+    offset: usize,
+}
+
+impl<'a> CabFolderReader<'a> {
+    fn new(folder: &'a CabFolderRef) -> Self {
+        Self {
+            blocks: CabBlockReader::new(folder),
+            current: Vec::new(),
+            offset: 0,
+        }
+    }
+}
+
+impl Read for CabFolderReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        while self.offset >= self.current.len() {
+            match self.blocks.next_block()? {
+                Some((payload, _)) => {
+                    self.current = payload;
+                    self.offset = 0;
+                }
+                None => return Ok(0),
+            }
+        }
+        let n = (self.current.len() - self.offset).min(out.len());
+        out[..n].copy_from_slice(&self.current[self.offset..self.offset + n]);
+        self.offset += n;
+        Ok(n)
+    }
 }
 
 /// True when bytes past a decoder's consumed length
@@ -2922,33 +3139,35 @@ fn cab_copy(
     out: &mut dyn Write,
     strict: bool,
 ) -> io::Result<u64> {
-    let blocks = cab_blocks(folder)?;
-    let total_uncomp: u64 = blocks.iter().map(|(_, n)| *n as u64).sum();
-    if offset + size > total_uncomp {
+    let (total_uncomp, total_comp) = cab_folder_totals(folder)?;
+    if offset > total_uncomp || size > total_uncomp - offset {
         return Err(corrupt(Kind::Cab, "file extends past end of its folder"));
     }
     let mut sink = SkipTake::new(out, offset, size);
     let compression = folder.compression;
+    // Blocks stream into the decoder one at a time; the
+    // folder itself is never held whole.
+    let mut blocks = CabBlockReader::new(folder);
     match compression & 0x000f {
         0 => {
-            for (payload, cb_uncomp) in &blocks {
-                if payload.len() < *cb_uncomp as usize {
+            while let Some((payload, cb_uncomp)) = blocks.next_block()? {
+                if payload.len() < cb_uncomp as usize {
                     return Err(corrupt(Kind::Cab, "stored block shorter than declared"));
                 }
-                if strict && trailing_nonzero(payload, *cb_uncomp as u64) {
+                if strict && trailing_nonzero(&payload, cb_uncomp as u64) {
                     return Err(corrupt(
                         Kind::Cab,
                         "stored block carries data past its declared size",
                     ));
                 }
-                sink.write_all(&payload[..*cb_uncomp as usize])?;
+                sink.write_all(&payload[..cb_uncomp as usize])?;
             }
         }
         1 => {
             // MSZIP: each block is 'CK' + raw deflate; the 32 KiB
             // dictionary carries over between blocks in a folder.
             let mut history: Vec<u8> = Vec::new();
-            for (payload, cb_uncomp) in &blocks {
+            while let Some((payload, cb_uncomp)) = blocks.next_block()? {
                 if payload.len() < 2 || &payload[0..2] != b"CK" {
                     return Err(corrupt(Kind::Cab, "MSZIP block missing CK signature"));
                 }
@@ -2961,14 +3180,14 @@ fn cab_copy(
                 let mut chunk = Vec::new();
                 decoder
                     .by_ref()
-                    .take(*cb_uncomp as u64 + 1)
+                    .take(cb_uncomp as u64 + 1)
                     .read_to_end(&mut chunk)
                     .map_err(|e| corrupt(Kind::Cab, &format!("MSZIP deflate error: {e}")))?;
-                if chunk.len() != *cb_uncomp as usize {
+                if chunk.len() != cb_uncomp as usize {
                     return Err(corrupt(Kind::Cab, "MSZIP block size mismatch"));
                 }
                 if strict
-                    && trailing_nonzero(payload, 2 + decoder.consumed_ceil())
+                    && trailing_nonzero(&payload, 2 + decoder.consumed_ceil())
                 {
                     return Err(corrupt(
                         Kind::Cab,
@@ -2990,20 +3209,16 @@ fn cab_copy(
                     &format!("invalid LZX window size {window_bits}"),
                 ));
             }
-            let stream: Vec<u8> = blocks.iter().flat_map(|(p, _)| p.iter().copied()).collect();
-            let consumed = lzx_decompress(
-                &stream,
+            // The LZX stream runs across block boundaries;
+            // the folder reader feeds it block by block.
+            lzx_decompress(
+                CabFolderReader::new(folder),
+                total_comp,
                 window_bits,
                 total_uncomp,
                 &mut sink,
                 strict,
             )?;
-            if strict && trailing_nonzero(&stream, consumed) {
-                return Err(corrupt(
-                    Kind::Cab,
-                    "LZX folder carries data past the compressed stream",
-                ));
-            }
         }
         2 => {
             // Quantum: window exponent in bits 8-12, level in
@@ -3018,10 +3233,10 @@ fn cab_copy(
                 ));
             }
             let mut decoder = QuantumDecoder::new(window_bits);
-            for (payload, cb_uncomp) in &blocks {
+            while let Some((payload, cb_uncomp)) = blocks.next_block()? {
                 decoder.decode_frame(
-                    payload,
-                    *cb_uncomp as u64,
+                    &payload,
+                    cb_uncomp as u64,
                     &mut sink,
                     strict,
                 )?;
@@ -3367,8 +3582,8 @@ const LZX_EXTRA_BITS: [u32; 50] = [
     13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
 ];
 
-fn lzx_read_lengths(
-    br: &mut BitReaderLzx,
+fn lzx_read_lengths<R: Read>(
+    br: &mut BitReaderLzx<R>,
     prev: &mut [u8],
     count: usize,
 ) -> io::Result<()> {
@@ -3473,20 +3688,21 @@ impl LzxState {
     }
 }
 
-fn lzx_decompress(
-    stream: &[u8],
+fn lzx_decompress<R: Read>(
+    stream: R,
+    stream_len: u64,
     window_bits: u32,
     expected: u64,
     out: &mut dyn Write,
     strict: bool,
-) -> io::Result<u64> {
+) -> io::Result<()> {
     let slots = LZX_POSITION_SLOTS[(window_bits - 15) as usize];
     let main_symbols = 256 + slots * 8;
     let mut position_base = [0u32; 50];
     for i in 1..50 {
         position_base[i] = position_base[i - 1] + (1u32 << LZX_EXTRA_BITS[i - 1]);
     }
-    let mut br = BitReaderLzx::new(stream);
+    let mut br = BitReaderLzx::new(stream, stream_len);
     let intel_size = if br.read(1) != 0 {
         Some((br.read(16) << 16) | br.read(16))
     } else {
@@ -3513,6 +3729,7 @@ fn lzx_decompress(
             return Err(corrupt(Kind::Cab, "invalid LZX block length"));
         }
         let block_end = state.output_total + block_length;
+        br.take_error()?;
         match block_type {
             1 | 2 => {
                 let aligned_tree = if block_type == 2 {
@@ -3610,15 +3827,12 @@ fn lzx_decompress(
                     if n < remaining && n % 2 == 1 {
                         return Err(corrupt(Kind::Cab, "LZX uncompressed block split"));
                     }
-                    br.read_raw(&mut buf[..n])?;
+                    let pad = br.read_raw(&mut buf[..n])?;
                     // An odd final chunk is followed by a
                     // pad byte the stream does not read;
                     // nonzero content there is unaccounted
                     // data, not alignment.
-                    if strict
-                        && n % 2 == 1
-                        && stream.get(br.pos - 1).is_some_and(|b| *b != 0)
-                    {
+                    if strict && pad.is_some_and(|b| b != 0) {
                         return Err(corrupt(
                             Kind::Cab,
                             "LZX pad byte carries data",
@@ -3639,12 +3853,12 @@ fn lzx_decompress(
         }
     }
     state.flush_frame(out)?;
-    // Bytes loaded into the bit reader minus the bits
-    // still buffered unread, rounded up to the byte
-    // holding the stream's last bit.
-    let loaded_bits = (br.pos as u64).saturating_mul(8);
-    let consumed_bits = loaded_bits.saturating_sub(br.bits as u64);
-    Ok(consumed_bits.div_ceil(8).min(stream.len() as u64))
+    br.take_error()?;
+    // Pull the rest of the folder through the source:
+    // every remaining block checksum validates, and in
+    // strict mode nonzero bytes past the consumed stream
+    // are unaccounted data, not padding.
+    br.drain_rest(strict)
 }
 
 // ---- ARJ ----
@@ -7596,6 +7810,106 @@ mod tests {
         let path = temp_file("lzx.cab", &cab);
         assert_eq!(copy_bytes(&path, Kind::Cab, 0).unwrap(), expected);
         assert_eq!(test_all(&path, Kind::Cab).unwrap(), 1);
+    }
+
+    #[test]
+    fn cab_folder_streams_many_blocks() {
+        // Stored: hundreds of blocks, entries sliced across
+        // block boundaries.
+        let block_len = 8192usize;
+        let mut expected = Vec::new();
+        let mut blocks = Vec::new();
+        for i in 0..400usize {
+            let chunk: Vec<u8> = (0..block_len)
+                .map(|j| ((i * block_len + j) * 31 + 7) as u8)
+                .collect();
+            expected.extend_from_slice(&chunk);
+            blocks.push(cab_block(&chunk, block_len as u16));
+        }
+        let cab = build_cab(
+            &[(0, blocks)],
+            &[
+                ("all.bin", expected.len() as u32, 0, 0),
+                ("slice.bin", 100_000, 0, 12_345),
+            ],
+        );
+        let path = temp_file("stored-many.cab", &cab);
+        assert_eq!(copy_bytes(&path, Kind::Cab, 0).unwrap(), expected);
+        assert_eq!(
+            copy_bytes(&path, Kind::Cab, 1).unwrap(),
+            expected[12_345..112_345]
+        );
+        assert_eq!(test_all(&path, Kind::Cab).unwrap(), 2);
+        // A checksum failure in the last block still fails
+        // the copy: streaming validates every block it
+        // passes, not only the ones before the slice.
+        let mut damaged = cab.clone();
+        *damaged.last_mut().unwrap() ^= 0xff;
+        let path = temp_file("stored-many-damaged.cab", &damaged);
+        let err = copy_bytes(&path, Kind::Cab, 1).unwrap_err().to_string();
+        assert!(err.contains("checksum"), "{err}");
+
+        // MSZIP: the dictionary carries across every block
+        // boundary in a long folder.
+        let chunk: Vec<u8> = (0..4000).map(|i| b"pattern-"[i % 8]).collect();
+        let mut blocks = vec![mszip_block(&chunk, &[])];
+        for _ in 1..48 {
+            blocks.push(mszip_block(&chunk, &chunk));
+        }
+        let expected: Vec<u8> = chunk.iter().copied().cycle().take(48 * 4000).collect();
+        let cab = build_cab(
+            &[(1, blocks)],
+            &[("big.bin", expected.len() as u32, 0, 0), ("tail.bin", 5000, 0, 187_000)],
+        );
+        let path = temp_file("mszip-many.cab", &cab);
+        assert_eq!(copy_bytes(&path, Kind::Cab, 0).unwrap(), expected);
+        assert_eq!(copy_bytes(&path, Kind::Cab, 1).unwrap(), expected[187_000..192_000]);
+        assert_eq!(test_all(&path, Kind::Cab).unwrap(), 2);
+
+        // LZX: the compressed stream split into one-byte
+        // blocks decodes exactly like one block, and a
+        // trailing block past the stream is judged in
+        // strict mode without being held whole.
+        let (stream, expected) = lzx_stream();
+        let blocks: Vec<Vec<u8>> = stream
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let uncomp = if i + 1 == stream.len() {
+                    expected.len() as u16
+                } else {
+                    0
+                };
+                cab_block(&[*b], uncomp)
+            })
+            .collect();
+        let cab = build_cab(
+            &[(3 | (15 << 8), blocks)],
+            &[("lzx.txt", expected.len() as u32, 0, 0)],
+        );
+        let path = temp_file("lzx-many.cab", &cab);
+        assert_eq!(copy_bytes(&path, Kind::Cab, 0).unwrap(), expected);
+        assert_eq!(test_all(&path, Kind::Cab).unwrap(), 1);
+
+        for (extra, clean) in [([0u8, 0], true), ([0xff, 0], false)] {
+            let cab = build_cab(
+                &[(
+                    3 | (15 << 8),
+                    vec![
+                        cab_block(&stream, expected.len() as u16),
+                        cab_block(&extra, 0),
+                    ],
+                )],
+                &[("lzx.txt", expected.len() as u32, 0, 0)],
+            );
+            let path = temp_file("lzx-trailing.cab", &cab);
+            assert_eq!(copy_bytes(&path, Kind::Cab, 0).unwrap(), expected);
+            assert_eq!(
+                compressed_content_clean(&path, Kind::Cab, None),
+                clean,
+                "extra {extra:?}"
+            );
+        }
     }
 
     #[test]
