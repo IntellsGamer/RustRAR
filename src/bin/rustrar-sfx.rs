@@ -250,33 +250,46 @@ fn parse_script(comment: &str) -> Script {
     s
 }
 
-/// True for an environment variable a script must never
-/// expand: credential carriers and secret-looking names.
+/// The one secret-name judgment, shared by the script
+/// expansion check and the Setup child-environment scrub
+/// in both stubs: a name one path treats as secret must
+/// never be readable or inheritable through the other.
 /// Expanding one into a Setup command line would hand the
 /// value to another program and to the process list; such
-/// references stay literal, like unknown names.
-fn var_is_secret(name: &str) -> bool {
-    // Judged with separators removed (`PASS_WORD`,
-    // `API-KEY` spell the words they hide) and as word
-    // tokens split on separators and case changes
-    // (`DB_PASS`, `myPassword`, `SSH_KEY`). Short markers
-    // match whole tokens only, so `COMPASS`,
-    // `KEYBOARD_LAYOUT`, and `AUTHOR` still expand.
+/// references stay literal, like unknown names. Judged
+/// with separators removed (`PASS_WORD`, `API-KEY` spell
+/// the words they hide) and as word tokens split on
+/// separators and case changes (`DB_PASS`, `myPassword`,
+/// `SSHKey`). Short markers match whole tokens only, so
+/// `COMPASS`, `KEYBOARD_LAYOUT`, and `AUTHOR` still
+/// expand; the session-bus address is configuration, not
+/// a credential, and is excepted by its exact name while
+/// session identifiers and cookies are secrets.
+fn secret_env_name(name: &str) -> bool {
     let normalized: String = name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_uppercase())
         .collect();
+    if matches!(
+        normalized.as_str(),
+        "PWD" | "OLDPWD" | "DBUSSESSIONBUSADDRESS"
+    ) {
+        return false;
+    }
     if normalized.starts_with("RUSTAR")
+        || normalized.starts_with("RUSTRAR")
         || normalized.starts_with("RARINI")
         || [
             "PASSWORD", "PASSWD", "PASSPHRASE", "PASSCODE",
-            "SECRET", "TOKEN", "APIKEY", "MASTERKEY",
-            "ENCRYPTIONKEY", "KEYSTORE", "KEYFILE", "KEYPAIR",
-            "PRIVATEKEY", "CREDENTIAL", "AUTHKEY", "ACCESSKEY",
-            "SESSION", "COOKIE", "BEARER", "CERTIFICATE",
-            "CONNECTIONSTRING", "DATABASEURL", "REDISURL",
+            "SECRET", "TOKEN", "APIKEY", "PRIVATEKEY",
+            "CREDENTIAL", "ACCESSKEY", "AUTHKEY", "MASTERKEY",
+            "ENCRYPTIONKEY", "SIGNINGKEY", "SESSIONKEY",
+            "SECRETKEY", "KEYSTORE", "KEYFILE", "KEYPAIR",
+            "COOKIE", "SESSIONID", "SESSID", "BEARER",
+            "CERTIFICATE", "CONNECTIONSTRING", "DATABASEURL", "REDISURL",
             "AMQPURL", "MONGODBURI", "WEBHOOK", "KUBECONFIG",
+            "SSHAUTHSOCK", "GPGAGENTINFO", "NETRC",
             "SEEDPHRASE", "MNEMONIC", "RECOVERYCODE",
             "BACKUPCODE", "VERIFICATIONCODE", "SECURITYCODE",
             "ACTIVATIONCODE", "CREDITCARD", "CARDNUMBER",
@@ -287,29 +300,41 @@ fn var_is_secret(name: &str) -> bool {
     {
         return true;
     }
+    // Word tokens: split on non-alphanumerics, on a
+    // lower-or-digit to upper case change (`myPassword`,
+    // `oauth2Token`), and before the last capital of an
+    // acronym run that starts a word (`SSHKey`,
+    // `APIKey`, `authHTTPToken`).
+    let chars: Vec<char> = name.chars().collect();
     let mut token = String::new();
-    let mut prev_lower = false;
     let mut tokens: Vec<String> = Vec::new();
-    for c in name.chars() {
+    for (i, c) in chars.iter().enumerate() {
         if !c.is_ascii_alphanumeric() {
             if !token.is_empty() {
                 tokens.push(std::mem::take(&mut token));
             }
-            prev_lower = false;
             continue;
         }
-        if prev_lower && c.is_ascii_uppercase() && !token.is_empty() {
-            tokens.push(std::mem::take(&mut token));
+        if !token.is_empty() && c.is_ascii_uppercase() {
+            let prev = chars[i - 1];
+            let next_lower = chars
+                .get(i + 1)
+                .is_some_and(|n| n.is_ascii_lowercase());
+            if prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_lower)
+            {
+                tokens.push(std::mem::take(&mut token));
+            }
         }
-        prev_lower = c.is_ascii_lowercase();
         token.push(c.to_ascii_uppercase());
     }
     if !token.is_empty() {
         tokens.push(token);
     }
     tokens.iter().any(|token| {
-        // A numbered secret is the same secret:
-        // PASS1, KEY2 and OTP2 judge as their word.
+        // A numbered secret is the same secret: PASS1,
+        // KEY2 and OTP2 judge as their word.
         let word = token.trim_end_matches(|c: char| c.is_ascii_digit());
         matches!(
             word,
@@ -317,106 +342,296 @@ fn var_is_secret(name: &str) -> bool {
                 | "JWT" | "OTP" | "TOTP" | "HOTP" | "MFA" | "PIN"
                 | "DSN" | "SALT" | "VAULT" | "OAUTH" | "PGP"
                 | "GPG" | "PEM" | "CVV" | "CVC" | "SSN" | "IBAN"
-        )
+                | "MASTER" | "SIGNATURE"
+        ) || token == "2FA"
     })
+}
+
+fn var_is_secret(name: &str) -> bool {
+    secret_env_name(name)
+}
+
+/// True when a value itself carries a secret, whatever
+/// name it was read through: credentials in a URL
+/// authority or query, a bearer or basic credential, a
+/// cookie header, or a credential assignment under a
+/// secret-bearing key in any spelling (snake_case or
+/// camelCase). The same judgment the full stub applies
+/// to config text and ambient values.
+fn value_carries_secret(value: &str) -> bool {
+    // A URL-encoded separator is still a separator, and
+    // a doubly encoded one assigns the same key once the
+    // outer layer is read.
+    let mut decoded = value.to_string();
+    for _ in 0..2 {
+        decoded = decoded
+            .replace("%3D", "=")
+            .replace("%3d", "=")
+            .replace("%3A", ":")
+            .replace("%3a", ":")
+            .replace("%26", "&")
+            .replace("%3F", "?")
+            .replace("%3f", "?")
+            .replace("%23", "#")
+            .replace("%25", "%");
+    }
+    let lower = decoded.to_ascii_lowercase();
+    for (at, _) in lower.match_indices("://") {
+        let rest = &lower[at + 3..];
+        let url = rest
+            .split([' ', '\t', '"', '\'', '<', '>'])
+            .next()
+            .unwrap_or("");
+        let authority = url.split(['/', '?', '#']).next().unwrap_or("");
+        if let Some((userinfo, _)) = authority.rsplit_once('@') {
+            if let Some((_, password)) = userinfo.split_once(':') {
+                if !password.is_empty() {
+                    return true;
+                }
+            } else if (userinfo.len() >= 20
+                && userinfo.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '-' | '_' | '.')
+                }))
+                || ["token", "secret", "password", "passwd"]
+                    .iter()
+                    .any(|word| userinfo.contains(word))
+            {
+                return true;
+            }
+        }
+        for part in url.split(['?', '#', '&', ';']) {
+            if let Some((key, param)) = part.split_once('=') {
+                let key = key
+                    .rsplit(['/', '?', '#', '&', ';'])
+                    .next()
+                    .unwrap_or(key);
+                if !param.is_empty()
+                    && (secret_bearing_key(key)
+                        || matches!(
+                            normalized_secret_key(key).as_str(),
+                            "key" | "code" | "signature" | "sig"
+                                | "auth" | "token"
+                        ))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    for scheme in ["bearer ", "bearer\t", "basic ", "basic\t"] {
+        for (at, _) in lower.match_indices(scheme) {
+            let rest = lower[at + scheme.len()..].trim_start();
+            if rest
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            {
+                return true;
+            }
+        }
+    }
+    // Password switches and credential assignments.
+    let bytes = decoded.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !(bytes[i].is_ascii_alphanumeric()
+            || matches!(bytes[i], b'_' | b'-'))
+        {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric()
+                || matches!(bytes[i], b'_' | b'-'))
+        {
+            i += 1;
+        }
+        let word = &decoded[start..i];
+        let word_lower = word.to_ascii_lowercase();
+        // A `-p` segment inside a path (`C:\my-project`)
+        // is a folder name, not a password switch; a
+        // `-hp` segment or a switch-position `-p` counts.
+        let prev = decoded[..start].chars().last();
+        let switch_position = prev.is_none_or(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '[' | '(' | '{' | '=' | ':'
+                        | ';' | ',' | '|'
+                )
+        });
+        if (word_lower.starts_with("-hp") && word.len() > 3)
+            || (switch_position
+                && word_lower.starts_with("-p")
+                && !word_lower.starts_with("-pm")
+                && word.len() > 2)
+        {
+            return true;
+        }
+        // The spaced form (`-p <value>`, `-hp <value>`)
+        // carries its password in the next word.
+        if switch_position
+            && matches!(word_lower.as_str(), "-p" | "-hp")
+            && decoded[i..]
+                .split_whitespace()
+                .next()
+                .is_some_and(|next| !next.starts_with('-'))
+        {
+            return true;
+        }
+        if !secret_bearing_key(word.trim_start_matches('-')) {
+            continue;
+        }
+        let long_option = word.starts_with("--");
+        let mut j = i;
+        while j < bytes.len()
+            && matches!(bytes[j], b' ' | b'\t' | b'"' | b'\'')
+        {
+            j += 1;
+        }
+        let assigned = if j < bytes.len()
+            && matches!(bytes[j], b'=' | b':')
+        {
+            j += 1;
+            true
+        } else {
+            long_option && j > i
+        };
+        if !assigned {
+            continue;
+        }
+        while j < bytes.len()
+            && matches!(bytes[j], b' ' | b'\t' | b'"' | b'\'')
+        {
+            j += 1;
+        }
+        let value_start = j;
+        while j < bytes.len()
+            && !matches!(
+                bytes[j],
+                b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\''
+                    | b';' | b',' | b']' | b'}' | b'#' | b'|'
+            )
+        {
+            j += 1;
+        }
+        let assigned_value =
+            decoded[value_start..j].to_ascii_lowercase();
+        if !assigned_value.is_empty()
+            && !matches!(
+                assigned_value.as_str(),
+                "true" | "false" | "1" | "0" | "yes" | "no"
+                    | "on" | "off" | "none" | "null" | "default"
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// A settings key in the form the secret check judges:
+/// camelCase and acronym boundaries become separators,
+/// hyphens become underscores, lower-case throughout.
+fn normalized_secret_key(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    let mut out = String::new();
+    for (i, c) in chars.iter().enumerate() {
+        if *c == '-' {
+            out.push('_');
+            continue;
+        }
+        if c.is_ascii_uppercase() && i > 0 {
+            let prev = chars[i - 1];
+            let next_lower = chars
+                .get(i + 1)
+                .is_some_and(|n| n.is_ascii_lowercase());
+            if prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_lower)
+            {
+                out.push('_');
+            }
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
+fn secret_bearing_key(key: &str) -> bool {
+    let key = normalized_secret_key(key);
+    let key = key.as_str();
+    matches!(
+        key,
+        "password" | "passwd" | "passphrase" | "passcode"
+            | "pwd" | "pass" | "api_key" | "apikey" | "secret"
+            | "token" | "access_token" | "auth_token"
+            | "private_key" | "credential" | "credentials"
+            | "auth" | "authorization" | "otp" | "pin"
+            | "mnemonic" | "seed_phrase" | "access_key"
+            | "secret_access_key" | "session_key"
+            | "encryption_key" | "signing_key" | "master_key"
+            | "secret_key" | "auth_key" | "cookie" | "cookies"
+            | "set_cookie" | "session_cookie" | "signature"
+            | "sig" | "client_secret" | "refresh_token"
+            | "id_token" | "session_id" | "sessionid"
+            | "cookie_value" | "token_value" | "bearer"
+    ) || [
+        "_password", "_passwd", "_passphrase", "_passcode",
+        "_pwd", "_api_key", "_secret", "_token",
+        "_private_key", "_credential", "_auth", "_otp",
+        "_pin", "_access_key", "_session_key",
+        "_encryption_key", "_signing_key", "_master_key",
+        "_secret_key", "_auth_key", "_cookie", "_signature",
+        "_session_id", "_bearer",
+    ]
+    .iter()
+    .any(|suffix| key.ends_with(suffix))
 }
 
 /// True when `value` is a credential this process holds,
 /// whatever name it was read through: an alias variable
-/// carrying the same password is the same secret.
-/// Containment runs both ways: a value embedding the
-/// credential, and a value that is the credential
-/// embedded in a carrier string such as an ini switch
-/// list, are both the secret.
+/// carrying the same password, master password, or saved
+/// password is the same secret, under any spelling of
+/// the carrier name. Containment runs both ways: a value
+/// embedding the credential, and a value that is the
+/// credential embedded in a carrier string such as an
+/// ini switch list, are both the secret.
 fn value_is_credential(value: &str) -> bool {
-    !value.is_empty()
-        && [
+    if value.is_empty() {
+        return false;
+    }
+    if value_carries_secret(value) {
+        return true;
+    }
+    env::vars_os().any(|(key, held)| {
+        let upper = key.to_string_lossy().to_ascii_uppercase();
+        [
             "RUSTAR_PASSWORD",
             "RUSTAR_MASTER_PASSWORD",
             "RUSTAR_NEW_MASTER_PASSWORD",
             "RUSTAR_SAVED_PASSWORD",
             "RARINISWITCHES",
         ]
-        .iter()
-        .any(|key| {
-            env::var(key).is_ok_and(|held| {
+        .contains(&upper.as_str())
+            && {
+                let held = held.to_string_lossy();
                 !held.is_empty()
                     && (held == value
-                        || (held.len() >= 4 && value.contains(&held))
+                        || (held.len() >= 4 && value.contains(&*held))
                         || (value.len() >= 4 && held.contains(value)))
-            })
-        })
+            }
+    })
 }
 
-/// True for an ambient environment name that carries a
-/// secret or a capability to use one, whatever program
-/// set it. Setup is archive-authored code: it must not
-/// inherit the user's ambient secrets along with the
-/// ordinary environment. Session markers are excluded:
-/// a session-bus address is configuration, not a
-/// credential.
+/// Ambient form of the shared judgment, for the Setup
+/// child-environment scrub: Setup is archive-authored
+/// code and must not inherit the user's ambient secrets
+/// along with the ordinary environment.
 fn env_name_is_secret(name: &str) -> bool {
-    let normalized: String = name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    // The shell's working-directory variables are not
-    // password abbreviations.
-    if matches!(normalized.as_str(), "PWD" | "OLDPWD") {
-        return false;
-    }
-    if matches!(
-        normalized.as_str(),
-        "SSHAUTHSOCK" | "GPGAGENTINFO" | "KUBECONFIG" | "NETRC"
-    ) || [
-        "PASSWORD", "PASSWD", "PASSPHRASE", "PASSCODE",
-        "SECRET", "TOKEN", "APIKEY", "PRIVATEKEY",
-        "CREDENTIAL", "ACCESSKEY", "AUTHKEY", "MASTERKEY",
-        "ENCRYPTIONKEY", "SIGNINGKEY", "SESSIONKEY",
-        "KEYSTORE", "KEYFILE", "KEYPAIR", "COOKIE",
-        "BEARER", "CONNECTIONSTRING", "DATABASEURL",
-        "REDISURL", "AMQPURL", "MONGODBURI", "WEBHOOK",
-        "SEEDPHRASE", "MNEMONIC", "RECOVERYCODE",
-        "BACKUPCODE", "VERIFICATIONCODE", "SECURITYCODE",
-        "ACTIVATIONCODE", "CREDITCARD", "CARDNUMBER",
-        "BANKACCOUNT", "ROUTINGNUMBER",
-    ]
-    .iter()
-    .any(|marker| normalized.contains(marker))
-    {
-        return true;
-    }
-    let mut token = String::new();
-    let mut prev_lower = false;
-    let mut tokens: Vec<String> = Vec::new();
-    for c in name.chars() {
-        if !c.is_ascii_alphanumeric() {
-            if !token.is_empty() {
-                tokens.push(std::mem::take(&mut token));
-            }
-            prev_lower = false;
-            continue;
-        }
-        if prev_lower && c.is_ascii_uppercase() && !token.is_empty() {
-            tokens.push(std::mem::take(&mut token));
-        }
-        prev_lower = c.is_ascii_lowercase();
-        token.push(c.to_ascii_uppercase());
-    }
-    if !token.is_empty() {
-        tokens.push(token);
-    }
-    tokens.iter().any(|token| {
-        let word = token.trim_end_matches(|c: char| c.is_ascii_digit());
-        matches!(
-            word,
-            "PASS" | "PWD" | "KEY" | "AUTH" | "PRIVATE" | "JWT"
-                | "OTP" | "TOTP" | "HOTP" | "MFA" | "PIN" | "DSN"
-                | "SALT" | "VAULT" | "OAUTH" | "PGP" | "GPG"
-                | "PEM" | "CVV" | "CVC" | "SSN" | "IBAN"
-        )
-    })
+    secret_env_name(name)
 }
 
 fn expand_vars(value: &str) -> String {
@@ -2170,13 +2385,78 @@ fn setup_drive_refusal(
     setup: &str,
     resolve: &dyn Fn(&str) -> Result<String, String>,
 ) -> Result<(), String> {
+    // The script travels inside the payload unchanged, so
+    // the elevated copy re-expands it in a different
+    // environment: a reference to anything but a stable
+    // system variable would name a different program or
+    // argument there, and a mapped or SUBST drive would
+    // not be visible at all. Both refuse before the
+    // prompt instead of running changed code elevated.
+    for token in setup_parts(setup) {
+        let mut rest = token.as_str();
+        while let Some(start) = rest.find('%') {
+            let after = &rest[start + 1..];
+            let Some(end) = after.find('%') else { break };
+            if end == 0 {
+                rest = after;
+                continue;
+            }
+            let name = after[..end].to_ascii_uppercase();
+            if !matches!(
+                name.as_str(),
+                "PROGRAMFILES"
+                    | "PROGRAMFILES(X86)"
+                    | "COMMONPROGRAMFILES"
+                    | "COMMONPROGRAMFILES(X86)"
+                    | "PROGRAMDATA"
+                    | "SYSTEMROOT"
+                    | "WINDIR"
+                    | "SYSTEMDRIVE"
+                    | "COMSPEC"
+            ) {
+                return Err(
+                    "the SFX Setup command expands an environment variable an elevated relaunch cannot carry faithfully; use a literal or system path in the script or re-run elevated"
+                        .to_string(),
+                );
+            }
+            rest = &after[end + 1..];
+        }
+    }
     for token in setup_parts_expanded(setup) {
-        let candidate = token.rsplit('=').next().unwrap_or(&token);
-        if is_drive_path(candidate) && resolve(candidate)? != candidate {
-            return Err(
-                "the SFX Setup command names a mapped or SUBST drive, which an elevated relaunch cannot carry; use a UNC or local path in the script or re-run elevated"
-                    .to_string(),
-            );
+        // A drive path anywhere in a token counts: the
+        // program, an `--path=Z:\...` value, a
+        // `file:///Z:/...` form, a verbatim prefix.
+        let bytes = token.as_bytes();
+        for at in 0..bytes.len().saturating_sub(1) {
+            if !bytes[at].is_ascii_alphabetic() || bytes[at + 1] != b':' {
+                continue;
+            }
+            // A drive form after a separator, or attached
+            // to a switch (`-dZ:\app`), counts. A scheme
+            // colon (`https://`) does not: its slash is
+            // doubled, a drive path's is not.
+            let prev_ok = at == 0
+                || matches!(
+                    bytes[at - 1],
+                    b'=' | b':' | b';' | b',' | b'"' | b'\''
+                        | b'(' | b'[' | b'{' | b'<' | b'|'
+                        | b'/' | b'\\'
+                )
+                || bytes.get(at + 2) == Some(&b'\\')
+                || (bytes.get(at + 2) == Some(&b'/')
+                    && bytes.get(at + 3) != Some(&b'/'));
+            if !prev_ok {
+                continue;
+            }
+            let candidate = token[at..].trim_end_matches([
+                ',', ';', ')', ']', '}', '>', '"', '\'',
+            ]);
+            if resolve(candidate)? != candidate {
+                return Err(
+                    "the SFX Setup command names a mapped or SUBST drive, which an elevated relaunch cannot carry; use a UNC or local path in the script or re-run elevated"
+                        .to_string(),
+                );
+            }
         }
     }
     Ok(())
@@ -2198,19 +2478,37 @@ fn elevate_once(
             // destination may sit on a mapped or substituted
             // drive the elevated copy cannot see: resolve
             // each before the prompt, and refuse clearly
-            // when one cannot be resolved instead of
-            // launching a copy that installs elsewhere.
-            let exe_resolved = resolve_drive_path(&exe.to_string_lossy())
-                .map_err(|e| bad(&e))?;
-            let cwd = env::current_dir().unwrap_or_default();
+            // when one cannot be resolved (or cannot travel
+            // as text without mangling) instead of launching
+            // a copy that installs elsewhere.
+            let utf8 = |path: &Path, what: &str| -> io::Result<&str> {
+                path.to_str().ok_or_else(|| {
+                    bad(&format!(
+                        "{what} is not valid UTF-8, so it cannot be carried into an elevated relaunch; re-run elevated"
+                    ))
+                })
+            };
+            let exe_resolved =
+                resolve_drive_path(utf8(exe, "executable path")?)
+                    .map_err(|e| bad(&e))?;
+            let cwd = env::current_dir().map_err(|e| {
+                bad(&format!(
+                    "cannot determine the working directory for an elevated relaunch ({e}); re-run elevated"
+                ))
+            })?;
             let cwd_resolved =
-                resolve_drive_path(&cwd.to_string_lossy())
+                resolve_drive_path(utf8(&cwd, "working directory")?)
                     .map_err(|e| bad(&e))?;
             if let Some(setup) = setup {
                 setup_drive_refusal(setup, &resolve_drive_path)
                     .map_err(|e| bad(&e))?;
             }
-            let dest_text = dest.map(|d| d.to_string_lossy().into_owned());
+            let dest_text = match dest {
+                Some(dest) => {
+                    Some(utf8(dest, "destination")?.to_string())
+                }
+                None => None,
+            };
             let carry = rewrite_elevation_carry(
                 carry,
                 dest_text.as_deref(),
@@ -2288,8 +2586,12 @@ fn run() -> io::Result<()> {
         .unwrap_or_else(|| "RustRAR SFX".to_string());
     let default_dest = match &script.path {
         Some(p) => {
-            let p = PathBuf::from(expand_vars(p));
-            if p.is_absolute() {
+            let expanded = expand_vars(p);
+            let p = PathBuf::from(&expanded);
+            // A drive-relative path (`Z:app`) resolves
+            // against that drive's current folder, not
+            // this process's working folder.
+            if p.is_absolute() || is_drive_path(&expanded) {
                 p
             } else {
                 env::current_dir()
@@ -2435,8 +2737,14 @@ fn run() -> io::Result<()> {
                 // Script text, not the expanded form.
                 println!("Running setup: {script_setup}");
             }
+            // A plain relative program name resolves inside
+            // the destination first; a drive or absolute
+            // form names its own location.
             let in_dest = dest.join(program);
-            let program_path = if in_dest.is_file() {
+            let program_path = if !is_drive_path(program)
+                && !Path::new(program).is_absolute()
+                && in_dest.is_file()
+            {
                 in_dest
             } else {
                 PathBuf::from(program)
@@ -2807,7 +3115,10 @@ mod tests {
     #[test]
     fn elevation_carry_resolves_mapped_drives() {
         let fake_resolve = |arg: &str| -> Result<String, String> {
-            Ok(match arg.strip_prefix("Z:\\") {
+            Ok(match arg
+                .strip_prefix("Z:\\")
+                .or_else(|| arg.strip_prefix("Z:/"))
+            {
                 Some(rest) => format!("\\\\server\\share\\{rest}"),
                 None => arg.to_string(),
             })
@@ -2868,6 +3179,91 @@ mod tests {
         assert!(
             setup_drive_refusal("C:\\setup.exe", &fake_resolve).is_ok()
         );
+        // A mapped drive anywhere in a token, and a
+        // non-system environment reference the elevated
+        // copy would re-expand differently, refuse too; a
+        // stable system variable carries.
+        assert!(setup_drive_refusal(
+            "setup.exe --path=Z:\\app",
+            &fake_resolve
+        )
+        .is_err());
+        assert!(setup_drive_refusal(
+            "setup.exe file:///Z:/app",
+            &fake_resolve
+        )
+        .is_err());
+        assert!(setup_drive_refusal(
+            "setup.exe -dZ:\\app",
+            &fake_resolve
+        )
+        .is_err());
+        assert!(setup_drive_refusal(
+            "setup.exe {Z:\\app}",
+            &fake_resolve
+        )
+        .is_err());
+        assert!(
+            setup_drive_refusal("%TEMP%\\setup.exe", &fake_resolve)
+                .is_err()
+        );
+        assert!(setup_drive_refusal(
+            "%ProgramFiles%\\App\\setup.exe",
+            &fake_resolve
+        )
+        .is_ok());
+        // One secret-name judgment for expansion and the
+        // child scrub, matching the full stub.
+        for name in [
+            "SSHKey",
+            "APIKey",
+            "EXAMPLE_CERTIFICATE_X",
+            "EXAMPLE_SESSION_ID_X",
+            "EXAMPLE_SIGNINGKEY_X",
+            "MY_KUBECONFIG",
+            "EXAMPLE_MASTER_X",
+        ] {
+            assert!(secret_env_name(name), "{name}");
+            assert_eq!(
+                var_is_secret(name),
+                env_name_is_secret(name),
+                "{name}"
+            );
+        }
+        assert!(!secret_env_name("DBUS_SESSION_BUS_ADDRESS"));
+        assert!(!secret_env_name("EXAMPLE_DIR_X"));
+        // A master-password alias and a secret-carrying
+        // value never expand; an ordinary path value does.
+        env::set_var("RUSTAR_MASTER_PASSWORD", "master-alias-secret");
+        env::set_var("EXAMPLE_ALIAS_X", "master-alias-secret");
+        assert_eq!(
+            expand_vars("setup.exe %EXAMPLE_ALIAS_X%"),
+            "setup.exe %EXAMPLE_ALIAS_X%"
+        );
+        env::remove_var("EXAMPLE_ALIAS_X");
+        env::remove_var("RUSTAR_MASTER_PASSWORD");
+        env::set_var(
+            "EXAMPLE_ENDPOINT_X",
+            "https://example.invalid/x?token=abc123",
+        );
+        assert_eq!(
+            expand_vars("%EXAMPLE_ENDPOINT_X%"),
+            "%EXAMPLE_ENDPOINT_X%"
+        );
+        env::remove_var("EXAMPLE_ENDPOINT_X");
+        env::set_var("EXAMPLE_DIR_X", "C:\\my-project");
+        assert_eq!(expand_vars("%EXAMPLE_DIR_X%"), "C:\\my-project");
+        env::remove_var("EXAMPLE_DIR_X");
+        assert!(value_carries_secret("accessToken = abc123"));
+        assert!(value_carries_secret("scanner --token abc123"));
+        assert!(value_carries_secret("Cookie: session=abc123"));
+        assert!(value_carries_secret("scanner -p abc123"));
+        assert!(value_carries_secret("scanner -hp abc123"));
+        assert!(value_carries_secret("bearer = abc123"));
+        assert!(value_carries_secret(
+            "https://example.invalid/x?page=2%26token%3Dabc123"
+        ));
+        assert!(!value_carries_secret("C:\\my-project\\bin"));
         // A substitution cycle refuses instead of recursing.
         let mut visited = Vec::new();
         assert!(drive_visit(&mut visited, 'Z', "Z:\\a").is_ok());
