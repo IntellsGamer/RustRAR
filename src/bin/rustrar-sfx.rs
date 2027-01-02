@@ -769,7 +769,8 @@ fn decoded_secret_text(text: &str) -> String {
 /// values are the same assignment in other spellings.
 /// A boolean or empty value is a flag, not a credential.
 fn xml_carries_secret(text: &str) -> bool {
-    let secret_value = |value: &str| {
+    let flag_shaped = |name: &str| normalized_secret_key(name).split('_').any(|segment| matches!(segment, "has"|"is"|"use"|"uses"|"reuse"|"enable"|"require"|"allow"|"show"|"keep"|"remember"|"auth"));
+    let secret_value = |value: &str, flag: bool| {
         let value = value
             .trim()
             .strip_prefix("<![CDATA[")
@@ -778,11 +779,11 @@ fn xml_carries_secret(text: &str) -> bool {
             .trim()
             .trim_matches(['"', '\'']);
         !value.is_empty()
-            && !matches!(
+            && !(flag && matches!(
                 value.to_ascii_lowercase().as_str(),
                 "true" | "false" | "1" | "0" | "yes" | "no" | "on"
                     | "off" | "none" | "null" | "default"
-            )
+            ))
     };
     let mut rest = text;
     while let Some(open) = rest.find('<') {
@@ -855,15 +856,15 @@ fn xml_carries_secret(text: &str) -> bool {
             tail.split('<').next().unwrap_or("")
         };
         if secret_bearing_key(name)
-            && (secret_value(element_text)
+            && (secret_value(element_text, flag_shaped(name))
                 || attrs
                     .iter()
-                    .any(|(_, value)| secret_value(value)))
+                    .any(|(_, value)| secret_value(value, flag_shaped(name))))
         {
             return true;
         }
         if attrs.iter().any(|(attr, value)| {
-            secret_bearing_key(attr) && secret_value(value)
+            secret_bearing_key(attr) && secret_value(value, flag_shaped(attr))
         }) {
             return true;
         }
@@ -874,12 +875,12 @@ fn xml_carries_secret(text: &str) -> bool {
             secret_bearing_key(value.trim())
         });
         if names_secret
-            && (secret_value(element_text)
+            && (secret_value(element_text, false)
                 || attrs.iter().any(|(attr, value)| {
                     matches!(
                         normalized_secret_key(attr).as_str(),
                         "value" | "content" | "text" | "data"
-                    ) && secret_value(value)
+                    ) && secret_value(value, false)
                 }))
         {
             return true;
@@ -912,8 +913,11 @@ fn secret_form_carries_secret(text: &str) -> bool {
     // assignment around it, and well-known token prefixes
     // are credentials wherever they sit in the text.
     if lower.contains("-----begin ")
-        && lower.contains("private key-----")
+        && lower.contains("private key")
     {
+        return true;
+    }
+    if lower.contains("age-secret-key-1") {
         return true;
     }
     for prefix in [
@@ -955,25 +959,11 @@ fn secret_form_carries_secret(text: &str) -> bool {
             return true;
         }
     }
-    for (at, _) in decoded.match_indices("eyJ") {
+    for (at, _) in decoded.match_indices("ey") {
+        if at > 0 && decoded.as_bytes()[at - 1].is_ascii_alphanumeric() { continue; }
         let mut parts = decoded[at..].splitn(3, '.');
-        let shaped = parts.next().is_some_and(|p| p.len() >= 10)
-            && parts.next().is_some_and(|p| {
-                p.len() >= 10
-                    && p.chars().all(|c| {
-                        c.is_ascii_alphanumeric()
-                            || matches!(c, '-' | '_')
-                    })
-            })
-            && parts.next().is_some_and(|p| {
-                p.chars()
-                    .take_while(|c| {
-                        c.is_ascii_alphanumeric()
-                            || matches!(c, '-' | '_')
-                    })
-                    .count()
-                    >= 10
-            });
+        let segment = |p: &str| p.len() >= 8 && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+        let shaped = parts.next().is_some_and(segment) && parts.next().is_some_and(segment) && parts.next().is_some_and(|p| p.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).count() >= 8);
         if shaped {
             return true;
         }
@@ -1032,7 +1022,8 @@ fn secret_form_carries_secret(text: &str) -> bool {
                     c.is_ascii_alphanumeric()
                         || matches!(c, '-' | '_' | '.')
                 }))
-                || ["token", "secret", "password", "passwd"]
+                || secret_bearing_key(userinfo)
+                || ["token","secret","password","passwd","privatekey","apikey","accesskey","secretkey","authkey","masterkey","sessionkey","signingkey","encryptionkey"]
                     .iter()
                     .any(|word| userinfo.contains(word))
                 || (userinfo.len() >= 16
@@ -1265,7 +1256,9 @@ fn normalized_secret_key(key: &str) -> String {
 fn secret_bearing_key(key: &str) -> bool {
     let normalized = normalized_secret_key(key);
     // Numbered, plural, and value-suffixed spellings name
-    // the same credential, in any combination.
+    // the same credential: password1, passwords, and
+    // master_password_value are judged as their base key,
+    // in any combination (password_values2, tokens_value).
     let mut base = normalized.as_str();
     loop {
         let trimmed =
@@ -1273,16 +1266,75 @@ fn secret_bearing_key(key: &str) -> bool {
         let trimmed = trimmed
             .strip_suffix("_values")
             .or_else(|| trimmed.strip_suffix("_value"))
+            .or_else(|| trimmed.strip_suffix("values"))
+            .or_else(|| trimmed.strip_suffix("value"))
             .unwrap_or(trimmed);
         if trimmed == base {
             break;
         }
         base = trimmed;
     }
-    secret_bearing_key_exact(base)
+    if secret_bearing_key_exact(base)
         || base
             .strip_suffix('s')
             .is_some_and(secret_bearing_key_exact)
+    {
+        return true;
+    }
+    // Separator-free spelling (`accesstoken`,
+    // `clientsecret`, `masterpassword`) names the same
+    // credential: judge the fused form against the fused
+    // exact names and long fused suffixes. Short suffixes
+    // stay out, so ordinary words ending in them
+    // (`compat`, `secretary`, `tokenizer`) stay plain.
+    let fused: String = base.chars().filter(|c| *c != '_').collect();
+    let fused = fused.strip_suffix('s').unwrap_or(&fused);
+    secret_bearing_key_exact(fused)
+        || [
+            "password",
+            "passwd",
+            "passphrase",
+            "passcode",
+            "apikey",
+            "secret",
+            "token",
+            "privatekey",
+            "credential",
+            "accesskey",
+            "sessionkey",
+            "encryptionkey",
+            "signingkey",
+            "masterkey",
+            "secretkey",
+            "authkey",
+            "cookie",
+            "sessionid",
+            "authorization",
+            "signature",
+            "licensekey",
+            "sshkey",
+            "recoverycode",
+            "backupcode",
+            "verificationcode",
+            "securitycode",
+            "activationcode",
+            "creditcard",
+            "cardnumber",
+            "bankaccount",
+            "routingnumber",
+            "seedphrase",
+            "connectionstring",
+            "databaseurl",
+            "redisurl",
+            "amqpurl",
+            "mongodburi",
+            "webhook",
+            "keypair",
+            "keystore",
+            "keyfile",
+        ]
+        .iter()
+        .any(|suffix| fused.len() >= suffix.len() && fused.ends_with(suffix))
 }
 
 fn secret_bearing_key_exact(key: &str) -> bool {
