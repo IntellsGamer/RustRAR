@@ -35694,6 +35694,42 @@ fn ensure_recreate_target(path: &Path, what: &str) -> io::Result<()> {
     ensure_no_foreign_magic_named(path, path, what, true)
 }
 
+/// True when a bare compression stream either carries
+/// no tar at all, or carries one complete tar archive.
+/// The first decompressed block decides: a plausible tar
+/// header (or the zero end blocks of an empty tar)
+/// claims the stream as a compressed tar, and then the
+/// whole tar must tile the stream with nothing after
+/// its end blocks.
+fn stream_tar_complete_if_tar(path: &Path, format: Format) -> bool {
+    let tar_format = match format {
+        Format::Gz => Format::TarGz,
+        Format::Bz2 => Format::TarBz2,
+        Format::Xz => Format::TarXz,
+        Format::Zst => Format::TarZst,
+        _ => return true,
+    };
+    let Ok(mut reader) = tar_reader(path, tar_format) else {
+        return false;
+    };
+    let mut head = [0u8; 512];
+    let mut got = 0usize;
+    while got < 512 {
+        match reader.read(&mut head[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(_) => return false,
+        }
+    }
+    if got < 512 {
+        return true;
+    }
+    if !tar_header_plausible(&head) && head.iter().any(|b| *b != 0) {
+        return true;
+    }
+    tar_stream_complete(path, tar_format).is_ok()
+}
+
 /// True when the file is a plain, parseable archive of
 /// `format` at offset 0, as opposed to that format's magic
 /// bytes in front of other data. Detection names ZIP and
@@ -35709,11 +35745,23 @@ fn plain_archive_contents(path: &Path, format: Format) -> bool {
         Format::Zip => parse_zip_eocd(path).is_some_and(|e| e.offset == 0)
             && zip_cd_records(path).is_ok(),
         Format::Rar => rar_header_valid_at(path, 0),
-        Format::SevenZ
-        | Format::Gz
+        Format::SevenZ => plain_detected_archive(path, format),
+        // A bare compression stream is named by its magic,
+        // not by what it carries: under a foreign or
+        // unnamed name a compressed tar detects as the
+        // stream alone, and judging only the stream let a
+        // deliberate recreate drop a concatenated second
+        // tar inside it. A stream carrying a tar must
+        // prove the tar is one complete archive, exactly
+        // as the tar-named form below does; a stream
+        // carrying anything else is plain stream data.
+        f @ (Format::Gz
         | Format::Bz2
         | Format::Xz
-        | Format::Zst => plain_detected_archive(path, format),
+        | Format::Zst) => {
+            plain_detected_archive(path, f)
+                && stream_tar_complete_if_tar(path, f)
+        }
         // A compressed tar is plain only when the stream
         // tiles the file and the tar inside it is one
         // archive: a concatenated second tar inside the
@@ -56563,11 +56611,11 @@ mod tests {
         };
         for (name, bytes) in [
             ("concat.tar", tar_all.clone()),
-            ("concat.tar.gz", gz_tar),
-            ("concat2.tar.gz", gz_two_members),
-            ("concat.tar.bz2", bz_tar),
-            ("concat.tar.xz", xz_tar),
-            ("concat.tar.zst", zst_tar),
+            ("concat.tar.gz", gz_tar.clone()),
+            ("concat2.tar.gz", gz_two_members.clone()),
+            ("concat.tar.bz2", bz_tar.clone()),
+            ("concat.tar.xz", xz_tar.clone()),
+            ("concat.tar.zst", zst_tar.clone()),
         ] {
             let path = dir.join(name);
             fs::write(&path, &bytes).unwrap();
@@ -56584,6 +56632,48 @@ mod tests {
                 repair_salvage(&path, &repaired).is_err(),
                 "{name} salvage incomplete"
             );
+        }
+
+        // The same wrapped concatenation under a foreign
+        // or unnamed name detects as the bare stream, and
+        // an explicit-format recreate must not use that to
+        // drop the second tar: add and update refuse with
+        // the file byte-identical, every wrapper alike.
+        let new_in = dir.join("new.txt");
+        fs::write(&new_in, b"new marker").unwrap();
+        let new_inputs = vec![new_in.to_string_lossy().into_owned()];
+        for bytes in [&gz_tar, &gz_two_members, &bz_tar, &xz_tar, &zst_tar] {
+            for name in ["victim.zip", "victim.bin"] {
+                let path = dir.join(name);
+                fs::write(&path, bytes).unwrap();
+                env::set_var("RUSTAR_AF", "zip");
+                env::set_var("RUSTAR_CLI_ADD", "1");
+                let refused =
+                    create_archive_inner(&path, &new_inputs);
+                env::remove_var("RUSTAR_CLI_ADD");
+                assert!(refused.is_err(), "-afzip add {name}");
+                assert_eq!(fs::read(&path).unwrap(), *bytes, "{name}");
+                let refused = update_cmd(&path, &new_inputs, false);
+                env::remove_var("RUSTAR_AF");
+                assert!(refused.is_err(), "-afzip update {name}");
+                assert_eq!(fs::read(&path).unwrap(), *bytes, "{name}");
+            }
+        }
+        // A truncated ZIP prefix in front of a payload:
+        // s- refuses and leaves the file byte-identical
+        // instead of dropping the prefix layer.
+        for prefix in [
+            &zip_bytes[..40],
+            &zip_bytes[..10],
+            b"PK\x05\x06\0\0\0\0\0\0".as_slice(),
+        ] {
+            let exe = dir.join("truncprefix.exe");
+            let mut exe_bytes = prefix.to_vec();
+            exe_bytes.extend_from_slice(&zip_bytes);
+            fs::write(&exe, &exe_bytes).unwrap();
+            assert!(convert_from_sfx(&exe).is_err());
+            assert_eq!(fs::read(&exe).unwrap(), exe_bytes);
+            assert!(!dir.join("truncprefix.zip").exists());
         }
 
         // ARJ with no main header converts with its
