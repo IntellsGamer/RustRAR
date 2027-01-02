@@ -30001,11 +30001,6 @@ enum ConvertOutputState {
     Present {
         identity: Option<(u64, u64)>,
         archive: Option<ArchiveIdentity>,
-        // Content digest: identity, size and timestamps can
-        // all be preserved by an in-place edit, so they alone
-        // cannot prove the output is the version the
-        // overwrite decision was made for.
-        digest: Option<[u8; 32]>,
         link_target: Option<PathBuf>,
         // Identity, size and times can all be forged by a
         // same-size in-place edit with restored times; the
@@ -30040,14 +30035,6 @@ fn convert_output_state(path: &Path) -> io::Result<ConvertOutputState> {
             identity: stable_file_identity(path),
             archive: if meta.is_file() || meta.file_type().is_symlink() {
                 archive_identity(path).ok()
-            } else {
-                None
-            },
-            digest: if meta.is_file()
-                || (meta.file_type().is_symlink()
-                    && fs::metadata(path).is_ok_and(|m| m.is_file()))
-            {
-                file_digest(path).ok()
             } else {
                 None
             },
@@ -30303,14 +30290,15 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
                 "convert in place would drop the archive signature/recovery trailer; convert to a different output or remove the trailer first",
             ));
         }
-        ensure_not_sfx(&input_abs, "convert")?;
-        ensure_no_trailing_data(&input_abs, "convert")?;
         // An image carrying two directory trees lists
         // only one of them; rebuilding over the input
         // would drop the other tree with the replacement,
         // whatever name the image was given. Any other
         // data around a legacy archive (appended bytes, a
         // stub or wrapper, set neighbours) refuses too.
+        // This runs before the trailing-data check, which
+        // judges by the archive formats and cannot verify
+        // a legacy image under an archive name.
         if let Ok(Format::Legacy(kind)) = detect(&input_abs) {
             if let Some(tree) = legacy::alternate_tree(&input_abs, kind) {
                 return Err(bad(&format!(
@@ -30324,6 +30312,8 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
                 )));
             }
         }
+        ensure_not_sfx(&input_abs, "convert")?;
+        ensure_no_trailing_data(&input_abs, "convert")?;
     } else {
         // A different output leaves the input untouched,
         // but state the new archive does not carry is said
