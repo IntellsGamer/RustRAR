@@ -3061,8 +3061,22 @@ mod imp {
         }
 
         #[test]
-        fn exe_path_never_empty() {
-            assert!(!exe_path().as_os_str().is_empty());
+        fn exe_path_is_absolute_existing_or_empty() {
+            // Not installed (no exe beside the DLL, no
+            // registry install) is empty, and callers
+            // no-op on it; anything returned is the
+            // absolute installed exe, never a bare name
+            // resolved through Explorer's PATH/cwd.
+            let exe = exe_path();
+            assert!(
+                exe.as_os_str().is_empty()
+                    || (exe.is_absolute()
+                        && exe.is_file()
+                        && exe.file_name().is_some_and(|n| {
+                            n.eq_ignore_ascii_case("rustrar.exe")
+                        })),
+                "{exe:?}"
+            );
         }
 
         #[test]
