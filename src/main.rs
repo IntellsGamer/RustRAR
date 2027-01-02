@@ -1926,16 +1926,75 @@ fn secret_bearing_key(key: &str) -> bool {
         let trimmed = trimmed
             .strip_suffix("_values")
             .or_else(|| trimmed.strip_suffix("_value"))
+            .or_else(|| trimmed.strip_suffix("values"))
+            .or_else(|| trimmed.strip_suffix("value"))
             .unwrap_or(trimmed);
         if trimmed == base {
             break;
         }
         base = trimmed;
     }
-    secret_bearing_key_exact(base)
+    if secret_bearing_key_exact(base)
         || base
             .strip_suffix('s')
             .is_some_and(secret_bearing_key_exact)
+    {
+        return true;
+    }
+    // Separator-free spelling (`accesstoken`,
+    // `clientsecret`, `masterpassword`) names the same
+    // credential: judge the fused form against the fused
+    // exact names and long fused suffixes. Short suffixes
+    // stay out, so ordinary words ending in them
+    // (`compat`, `secretary`, `tokenizer`) stay plain.
+    let fused: String = base.chars().filter(|c| *c != '_').collect();
+    let fused = fused.strip_suffix('s').unwrap_or(&fused);
+    secret_bearing_key_exact(fused)
+        || [
+            "password",
+            "passwd",
+            "passphrase",
+            "passcode",
+            "apikey",
+            "secret",
+            "token",
+            "privatekey",
+            "credential",
+            "accesskey",
+            "sessionkey",
+            "encryptionkey",
+            "signingkey",
+            "masterkey",
+            "secretkey",
+            "authkey",
+            "cookie",
+            "sessionid",
+            "authorization",
+            "signature",
+            "licensekey",
+            "sshkey",
+            "recoverycode",
+            "backupcode",
+            "verificationcode",
+            "securitycode",
+            "activationcode",
+            "creditcard",
+            "cardnumber",
+            "bankaccount",
+            "routingnumber",
+            "seedphrase",
+            "connectionstring",
+            "databaseurl",
+            "redisurl",
+            "amqpurl",
+            "mongodburi",
+            "webhook",
+            "keypair",
+            "keystore",
+            "keyfile",
+        ]
+        .iter()
+        .any(|suffix| fused.len() >= suffix.len() && fused.ends_with(suffix))
 }
 
 fn secret_bearing_key_exact(key: &str) -> bool {
@@ -2711,9 +2770,24 @@ fn secret_form_carries_secret(text: &str, strict_switches: bool) -> bool {
                 && userinfo
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
-                || ["token", "secret", "password", "passwd"]
-                    .iter()
-                    .any(|word| userinfo.contains(word))
+                || secret_bearing_key(userinfo)
+                || [
+                    "token",
+                    "secret",
+                    "password",
+                    "passwd",
+                    "privatekey",
+                    "apikey",
+                    "accesskey",
+                    "secretkey",
+                    "authkey",
+                    "masterkey",
+                    "sessionkey",
+                    "signingkey",
+                    "encryptionkey",
+                ]
+                .iter()
+                .any(|word| userinfo.contains(word))
                 || (userinfo.len() >= 16
                     && userinfo.bytes().all(|b| {
                         b.is_ascii_alphanumeric()
@@ -2802,7 +2876,7 @@ fn secret_form_carries_secret(text: &str, strict_switches: bool) -> bool {
         let start = i;
         while i < bytes.len()
             && (bytes[i].is_ascii_alphanumeric()
-                || matches!(bytes[i], b'_' | b'-' | b'.'))
+                || matches!(bytes[i], b'_' | b'-' | b'.' | b'/'))
         {
             i += 1;
         }
@@ -2818,36 +2892,49 @@ fn secret_form_carries_secret(text: &str, strict_switches: bool) -> bool {
         let mut key_end = i;
         {
             // Even a secret-bearing first word (`pass`)
-            // may be half of a spaced key (`pass word`):
-            // the pair is judged first, the single word
-            // only when no pair forms.
+            // may be half of a spaced key (`pass word`,
+            // `secret access key`): joined forms are
+            // judged first, the single word only when
+            // no joined form matches. A slash between
+            // the words (`api / key`) joins them too.
+            let mut parts = vec![normalized_secret_key(key)];
             let mut k = i;
-            while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
-                k += 1;
+            for _ in 0..2 {
+                let mut m = k;
+                while m < bytes.len()
+                    && matches!(bytes[m], b' ' | b'\t')
+                {
+                    m += 1;
+                }
+                if m < bytes.len() && bytes[m] == b'/' {
+                    m += 1;
+                    while m < bytes.len()
+                        && matches!(bytes[m], b' ' | b'\t')
+                    {
+                        m += 1;
+                    }
+                }
+                let word_start = m;
+                while m < bytes.len()
+                    && (bytes[m].is_ascii_alphanumeric()
+                        || matches!(bytes[m], b'_' | b'-'))
+                {
+                    m += 1;
+                }
+                if m == word_start {
+                    break;
+                }
+                parts.push(normalized_secret_key(
+                    &text[word_start..m],
+                ));
+                if secret_bearing_key(&parts.join("_"))
+                    || secret_bearing_key(&parts.concat())
+                {
+                    key_end = m;
+                }
+                k = m;
             }
-            let word_start = k;
-            while k < bytes.len()
-                && (bytes[k].is_ascii_alphanumeric()
-                    || matches!(bytes[k], b'_' | b'-'))
-            {
-                k += 1;
-            }
-            let joined = format!(
-                "{}_{}",
-                normalized_secret_key(key),
-                normalized_secret_key(&text[word_start..k])
-            );
-            let fused = format!(
-                "{}{}",
-                normalized_secret_key(key),
-                normalized_secret_key(&text[word_start..k])
-            );
-            if k != word_start
-                && (secret_bearing_key(&joined)
-                    || secret_bearing_key(&fused))
-            {
-                key_end = k;
-            } else if !secret_bearing_key(key) {
+            if key_end == i && !secret_bearing_key(key) {
                 continue;
             }
         }
@@ -2874,7 +2961,16 @@ fn secret_form_carries_secret(text: &str, strict_switches: bool) -> bool {
             }
             true
         } else {
-            long_option && j > i
+            // A space- or tab-separated pair
+            // (`masterpassword hunter2`) assigns the
+            // same way in loose YAML-shaped text.
+            (long_option && j > i)
+                || (j > key_end
+                    && text[key_end..j]
+                        .bytes()
+                        .all(|b| matches!(b, b' ' | b'\t'))
+                    && j < bytes.len()
+                    && bytes[j].is_ascii_alphanumeric())
         };
         if !assigned {
             continue;
@@ -68689,6 +68785,53 @@ mod tests {
             "passw0rd = hunter2\n",
             "note = \u{455}k_live_51H7example\n",
             "<password>&#104;unter2</password>\n",
+            // Concatenated, slash-separated, and
+            // slash-and-space keys in YAML form name the
+            // same credential as their separated spelling.
+            "accesstoken: hunter2\n",
+            "clientsecret: hunter2\n",
+            "masterpassword: hunter2\n",
+            "privatekey: hunter2\n",
+            "secretkey: hunter2\n",
+            "authtoken: hunter2\n",
+            "refreshtoken: hunter2\n",
+            "sessioncookie: hunter2\n",
+            "seedphrase: hunter2\n",
+            "connectionstring: hunter2\n",
+            "databaseurl: hunter2\n",
+            "secretaccesskey: hunter2\n",
+            "dbpassword: hunter2\n",
+            "appsecret: hunter2\n",
+            "myaccesstoken: hunter2\n",
+            "passwordvalue: hunter2\n",
+            "accesstokens: hunter2\n",
+            "api/key: hunter2\n",
+            "private/key: hunter2\n",
+            "secret/access/key: hunter2\n",
+            "access/key: hunter2\n",
+            "session/key: hunter2\n",
+            "signing/key: hunter2\n",
+            "recovery/code: hunter2\n",
+            "credit/card: hunter2\n",
+            "database/url: hunter2\n",
+            "api / key: hunter2\n",
+            "private / key: hunter2\n",
+            "secret / access / key: hunter2\n",
+            "access / key: hunter2\n",
+            "masterpassword hunter2\n",
+            "accesstoken\thunter2\n",
+            "clientsecret hunter2\n",
+            "privatekey\thunter2\n",
+            "api/key hunter2\n",
+            "api/key\thunter2\n",
+            "url = https://privatekey@example.invalid/\n",
+            "url = https://apikey@example.invalid/\n",
+            "url = https://masterpassword@example.invalid/\n",
+            "accesst0ken: hunter2\n",
+            "clientsecr3t: hunter2\n",
+            "priv4tekey: hunter2\n",
+            "api/k3y: hunter2\n",
+            "note = AIzaSyExampleExampleExampleExample12\n",
         ] {
             assert!(config_text_carries_secret(text), "{text}");
             assert!(value_carries_secret(text), "{text}");
@@ -68698,8 +68841,17 @@ mod tests {
             "<token_count>5</token_count>\n",
             "<password_hint>visible</password_hint>\n",
             "note = sk_live_short\n",
+            "compat = true\n",
+            "secretary = visible\n",
+            "tokenizer = fast\n",
+            "author = visible\n",
+            "monkey = visible\n",
+            "api/keyboard: visible\n",
+            "private/keyboard: visible\n",
+            "access/keyboard: visible\n",
         ] {
             assert!(!config_text_carries_secret(text), "{text}");
+            assert!(!value_carries_secret(text), "{text}");
         }
         assert!(secret_env_name("P\u{430}SSWORD"));
         assert!(secret_env_name("pass\u{2060}word"));
