@@ -210,14 +210,16 @@ fn save_extra(map: &HashMap<String, String>) {
             crate::batch2::line_value_encode(&map[k])
         ));
     }
+    if text.len() > 16 * 1024 * 1024 {
+        return;
+    }
     let _ = crate::atomic_write(&path, text.as_bytes());
 }
 fn extra_set(pairs: &[(&str, &str)]) {
-    let mut map = load_extra();
-    for (k, v) in pairs {
-        map.insert(k.to_string(), v.to_string());
-    }
-    save_extra(&map);
+    // Merge over the current file with a change check,
+    // so a concurrent dialog update is not clobbered by
+    // a stale map.
+    let _ = crate::update_kv_file(&extra_path(), pairs);
 }
 fn lines_path(name: &str) -> PathBuf {
     crate::config_path()
@@ -249,6 +251,9 @@ fn save_lines(name: &str, lines: &[String]) {
         .map(|l| crate::batch2::line_value_encode(l))
         .collect::<Vec<_>>()
         .join("\n");
+    if text.len() > 16 * 1024 * 1024 {
+        return;
+    }
     let _ = crate::atomic_write(&path, text.as_bytes());
 }
 fn log_line(text: &str) {
